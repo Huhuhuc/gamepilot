@@ -8,9 +8,17 @@ import time
 from ..tasks import TaskSpec
 
 
-SYSTEM_PROMPT = """You control a real 2D survival shooter. You MUST call step_game exactly once and return no prose. The environment verifies task success. Direction indices: 0=stay/no shot, 1=right, 2=down-right, 3=down, 4=down-left, 5=left, 6=up-left, 7=up, 8=up-right; screen y increases downward. move and shoot are direction indices, not counts. repeat is the number of identical game actions and must stay within the supplied limit. Use the current structured observation and bounded recent measured outcomes to complete the objective and preserve health. Missing entities are omitted from the nearest-enemy/pickup lists. Enemy and pickup types use names decoded from game enums."""
+SYSTEM_PROMPT = """You control a real 2D survival shooter. You MUST call step_game exactly once and return no prose. The environment verifies task success. Direction indices: 0=stay/no shot, 1=right, 2=down-right, 3=down, 4=down-left, 5=left, 6=up-left, 7=up, 8=up-right; screen y increases downward. move and shoot are direction indices, not counts. 0 means do not move or fire. Each visible enemy includes aim_direction: the correct shoot index toward that enemy. Each visible pickup includes move_direction toward it. For a kill objective with a visible enemy, shoot using its aim_direction; do not choose 0. repeat is a batch of identical game actions, not a wait duration. To limit model round trips, usually choose the largest safe repeat allowed by tool_limits; choose a shorter batch only when the current state calls for a near-term reaction. The runner checks the task and terminal state after every individual game action and stops the batch immediately when needed. Use the current structured observation and bounded recent measured outcomes to complete the objective and preserve health. Missing entities are omitted from the nearest-enemy/pickup lists. Enemy and pickup types use names decoded from game enums."""
 ENEMY_TYPES = {0: "basic", 1: "shelled", 2: "fast_small", 3: "bomber"}
 PICKUP_TYPES = {0: "speed", 1: "rapid_fire", 2: "spiral_shot"}
+
+
+def _direction_index(dx: float, dy: float) -> int:
+    horizontal = 0 if abs(dx) < 1e-6 else (1 if dx > 0 else -1)
+    vertical = 0 if abs(dy) < 1e-6 else (1 if dy > 0 else -1)
+    return {(0, 0): 0, (1, 0): 1, (1, 1): 2, (0, 1): 3,
+            (-1, 1): 4, (-1, 0): 5, (-1, -1): 6, (0, -1): 7,
+            (1, -1): 8}[(horizontal, vertical)]
 
 
 @dataclass(frozen=True)
@@ -34,7 +42,8 @@ def observation_summary(obs, info: dict) -> dict:
     for index in range(6):
         row = values[12 + 8 * index:20 + 8 * index]
         if row[6] > 0.5:
-            enemies.append({"relative_xy": row[0:2], "relative_velocity": row[2:4],
+            enemies.append({"relative_xy": row[0:2], "aim_direction": _direction_index(row[0], row[1]),
+                            "relative_velocity": row[2:4],
                             "health_fraction": row[4],
                             "type": ENEMY_TYPES.get(round(row[5] * 3), "unknown"),
                             "collision_radius": row[7]})
@@ -42,7 +51,7 @@ def observation_summary(obs, info: dict) -> dict:
     for index in range(2):
         row = values[60 + 4 * index:64 + 4 * index]
         if row[3] > 0.5:
-            pickups.append({"relative_xy": row[0:2],
+            pickups.append({"relative_xy": row[0:2], "move_direction": _direction_index(row[0], row[1]),
                             "type": PICKUP_TYPES.get(round(row[2] * 2), "unknown")})
     return {"episode": {key: info.get(key) for key in
                 ("seconds", "health", "damage", "kills", "pickups_collected", "reward")},

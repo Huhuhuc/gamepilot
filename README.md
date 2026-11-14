@@ -79,7 +79,7 @@ flowchart LR
 
 ## LLM 游戏任务 Agent
 
-`evaluate-llm` 是独立于 PPO 的工具调用 Agent。模型每轮只能请求 `step_game(move, shoot, repeat)`；参数由本地严格校验，runner 在每个游戏步后检查任务完成/死亡，模型不能重置环境、改种子或自行报告成功。首版读取与 PPO 相同的 76 维结构化状态，不读图像、不训练模型。每局默认向模型提供最近 4 次的动作、状态变化和任务结果摘要，可用 `--history-window 0..16` 调整；不保存或回传模型思维过程，跨局会清空记忆。
+`evaluate-llm` 是独立于 PPO 的工具调用 Agent。模型每轮只能请求 `step_game(move, shoot, repeat)`；参数由本地严格校验，runner 在每个游戏步后检查任务完成/死亡，模型不能重置环境、改种子或自行报告成功。`repeat` 是降低模型往返次数的批量动作，runner 仍逐步执行并在每步检查终止条件。结构化状态除相对坐标外，也提供敌人 `aim_direction` 和道具 `move_direction`，将实体方位映射到 9 向离散动作。首版读取与 PPO 相同的 76 维结构化状态，不读图像、不训练模型。每局默认向模型提供最近 4 次的动作、状态变化和任务结果摘要，可用 `--history-window 0..16` 调整；不保存或回传模型思维过程，跨局会清空记忆。
 
 支持两种动作接口：本地 Ollama 使用 `/api/chat` 的 JSON Schema 约束动作输出，runner 解析、严格校验后执行；OpenAI-compatible 服务使用原生 function calling。Ollama 的结构化输出不等同于模型自主调用工具。PowerShell 示例：
 

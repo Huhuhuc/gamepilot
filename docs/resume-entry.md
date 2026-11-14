@@ -16,7 +16,7 @@
 
 当前自动化测试为 43 项通过，包含真实 Godot 环境测试。规则策略经工具接口适配后的真实游戏 smoke 在 seed 2000 达成 `kill_target`：29.47 秒完成 20 杀。模拟 Provider 覆盖 LLM 评测 CLI 到跨运行配对报告的数据链，并验证后续提示会包含上一动作的状态变化摘要。这些结果证明评测工程和 grader 集成，不是语言模型表现。
 
-2026-11-14 使用 Ollama `qwen3:4b` 完成 JSON Schema Provider smoke：模型返回 4 个通过校验的动作，真实游戏推进 4 步；第 5 次响应使单局累计用量超过 6,000-token 预算，episode 按预期标记为 invalid。尚无有效的真实模型任务成功率或 LLM 对照结果。简历可写接口与预算保护实现，不得把该 smoke 描述成任务完成或模型能力成绩，详见 `docs/llm-provider-smoke.md`。
+2026-11-14 使用 Ollama `qwen3:4b` 完成 JSON Schema Provider smoke。加入结构化 `aim_direction` 后，seed 2000–2004 的 5 局诊断运行中，规则策略 5/5 完成任务；LLM 有效游戏结果 1/5、成功 0/1，另 4 局因 8 次请求上限而无效。有效配对样本仅 1 局；该结果不足以证明策略效果。模型消耗 39 次请求、65,443 prompt tokens 和 926 completion tokens，显示当前主要瓶颈是交互成本与生存策略。不得将其表述为模型成功率对照结论，详见 `docs/llm-provider-smoke.md`。
 
 ## 面试时的贡献边界
 

@@ -32,7 +32,7 @@ flowchart LR
 ## Decision Cycle
 
 1. A task file is loaded and hashed before the game starts.
-2. The runner resets the real game with the requested seed and summarizes player state, nearby enemies/pickups, and wall distances.
+2. The runner resets the real game with the requested seed and summarizes player state, nearby enemies/pickups, and wall distances. It includes discrete aim/move direction indices derived from relative coordinates to align entities with the 9-way action space.
 3. The provider returns exactly one `step_game` call. Movement/shoot indices must be integers in 0–8, and `repeat` must be in the configured range.
 4. The runner executes the bounded action batch one environment step at a time. After each step it runs the deterministic grader and stops immediately on task success/failure, natural termination, truncation, or execution error.
 5. The next request receives fresh state and a configurable bounded window of recent action/outcome summaries, including measured health, damage, kills, pickups, and task status deltas. Memory resets for each episode; hidden reasoning is not retained or sent back.

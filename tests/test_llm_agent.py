@@ -212,13 +212,17 @@ def test_provider_safe_url_drops_userinfo_and_query_secrets():
 
 def test_observation_summary_decodes_game_enemy_and_pickup_types():
     obs = np.zeros(76, dtype=np.float32)
+    obs[12], obs[13] = 0.5, -0.5
     obs[12 + 5] = 1 / 3
     obs[12 + 6] = 1
+    obs[60], obs[61] = -0.5, 0.5
     obs[60 + 2] = 0.5
     obs[60 + 3] = 1
     summary = observation_summary(obs, {})
     assert summary["nearest_enemies"][0]["type"] == "shelled"
+    assert summary["nearest_enemies"][0]["aim_direction"] == 8
     assert summary["nearest_pickups"][0]["type"] == "rapid_fire"
+    assert summary["nearest_pickups"][0]["move_direction"] == 4
 
 
 def test_environment_start_failure_is_recorded_as_invalid_episode(tmp_path, monkeypatch):
@@ -312,6 +316,26 @@ def test_recent_action_memory_is_bounded_structured_and_cleared_between_episodes
         action=action, after_obs=obs_before, after_info=before_info,
         grade={"status": "running", "reason": None}, executed_repeat=1)
     assert agent.history == []
+
+
+def test_agent_prompt_explains_action_batch_and_firing_semantics():
+    class PromptProvider:
+        messages = None
+
+        def call_tool(self, messages, *, max_repeat):
+            self.messages = messages
+            return ChatResult("step_game", {"move": 0, "shoot": 2, "repeat": 3},
+                {"role": "assistant", "content": ""},
+                {"prompt_tokens": 1, "completion_tokens": 1})
+
+    provider = PromptProvider()
+    task = load_task(TASK_DIR / "kill_target.json")
+    TaskAgent(provider, max_repeat=30).decide(
+        task, np.zeros(76), {}, decision_index=0)
+    prompt = provider.messages[0]["content"]
+    assert "largest safe repeat" in prompt
+    assert "checks the task and terminal state after every individual game action" in prompt
+    assert "shoot using its aim_direction" in prompt
 
 
 def test_provider_failure_counts_the_attempt_in_agent_usage():
