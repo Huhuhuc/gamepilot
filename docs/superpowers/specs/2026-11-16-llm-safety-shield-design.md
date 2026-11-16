@@ -1,7 +1,7 @@
 # Optional LLM Movement Safety Shield
 
 Date: 2026-11-16
-Status: Design approved in conversation; awaiting written-spec review.
+Status: Design reviewed and approved; implementation plan in progress.
 
 ## Goal
 
