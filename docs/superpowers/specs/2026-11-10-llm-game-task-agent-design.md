@@ -1,7 +1,7 @@
 # LLM Game Task Agent Design
 
 Date: 2026-11-10
-Status: Ollama JSON Schema and OpenAI-compatible function-calling paths are implemented; 43 automated tests pass. A live `qwen3:4b` smoke executed four valid actions before the 6,000-token episode budget stopped the run; this is protocol evidence, not a task capability result. See `docs/llm-provider-smoke.md`.
+Status: Ollama JSON Schema and OpenAI-compatible function-calling paths are implemented; damage-triggered batch interruption and replanning context are covered by 45 automated tests. A 2026-11-16 five-seed `qwen3:4b` diagnostic produced four valid game failures and one request-budget invalid episode, with zero task successes. This is limited diagnostic evidence, not a task capability benchmark. See `docs/llm-provider-smoke.md`.
 
 ## Goal
 

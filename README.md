@@ -79,9 +79,9 @@ flowchart LR
 
 ## LLM 游戏任务 Agent
 
-`evaluate-llm` 是独立于 PPO 的工具调用 Agent。模型每轮只能请求 `step_game(move, shoot, repeat)`；参数由本地严格校验，runner 在每个游戏步后检查任务完成/死亡，模型不能重置环境、改种子或自行报告成功。`repeat` 是降低模型往返次数的批量动作，runner 仍逐步执行并在每步检查终止条件。结构化状态除相对坐标外，也提供敌人 `aim_direction` 和道具 `move_direction`，将实体方位映射到 9 向离散动作。首版读取与 PPO 相同的 76 维结构化状态，不读图像、不训练模型。每局默认向模型提供最近 4 次的动作、状态变化和任务结果摘要，可用 `--history-window 0..16` 调整；不保存或回传模型思维过程，跨局会清空记忆。
+`evaluate-llm` 是独立于 PPO 的工具调用 Agent。模型每轮只能请求 `step_game(move, shoot, repeat)`；参数由本地严格校验，runner 在每个游戏步后检查任务完成/死亡，模型不能重置环境、改种子或自行报告成功。`repeat` 是降低模型往返次数的批量动作，runner 仍逐步执行并在每步检查终止条件。结构化状态除相对坐标外，也提供敌人 `aim_direction` 和道具 `move_direction`，将实体方位映射到 9 向离散动作。首版读取与 PPO 相同的 76 维结构化状态，不读图像、不训练模型。每局默认向模型提供最近 4 次的动作、关键数值变化和任务结果摘要，可用 `--history-window 0..16` 调整；完整前后状态保留在本地 trace 中，不重复发送给模型。不保存或回传模型思维过程，跨局会清空记忆。
 
-支持两种动作接口：本地 Ollama 使用 `/api/chat` 的 JSON Schema 约束动作输出，runner 解析、严格校验后执行；OpenAI-compatible 服务使用原生 function calling。Ollama 的结构化输出不等同于模型自主调用工具。PowerShell 示例：
+支持两类动作接口：本地 Ollama 使用 `/api/chat` 的 JSON Schema 约束动作输出，runner 解析、严格校验后执行；DeepSeek、OpenAI 和自定义 OpenAI-compatible 服务使用原生 function calling。Ollama 的结构化输出不等同于模型自主调用工具。PowerShell 示例：
 
 ```powershell
 $env:GAMEPILOT_LLM_PROVIDER = "ollama"
@@ -92,7 +92,24 @@ $env:GAMEPILOT_LLM_MODEL = "qwen3:4b" # 换成 Ollama 中已经安装且支持�
 .\.venv\Scripts\python.exe -m gamepilot.experiment evaluate-llm --task-id kill_target --episodes 1 --start-seed 2000 --output runs/llm-smoke
 ```
 
-兼容云端服务时设置 `GAMEPILOT_LLM_PROVIDER=openai_compatible`、`GAMEPILOT_LLM_BASE_URL`、`GAMEPILOT_LLM_MODEL` 和 `GAMEPILOT_LLM_API_KEY`。密钥只从进程环境读取；报告中的服务地址会去除用户信息和查询参数。云端请求强制选择 `step_game` function；Ollama 请求以动态 `repeat` 上限生成严格 JSON Schema，并通过 `options.num_predict` 限制生成长度。单次生成默认最多 768 token，可用 `GAMEPILOT_LLM_MAX_COMPLETION_TOKENS` 设置为 64–8192；每局有默认 60 次请求上限，可用 `--max-requests-per-episode` 调整；可选 `--max-tokens-per-episode` 限制服务端报告的 Token 总数，单次请求超时可用 `GAMEPILOT_LLM_TIMEOUT_SECONDS` 设置为 1–600 秒。报告记录任务结果、动作、延迟、失败请求数和服务端 token 用量；API/参数错误及预算耗尽计为无效 episode，不记成游戏失败。最多对格式错误的动作输出修复一次。
+使用官方托管服务时可选命名 provider preset，它们要求显式模型名和 API key；自定义兼容服务仍使用 `openai_compatible` 并显式设置 endpoint：
+
+```powershell
+# DeepSeek API；将模型名换成账户可用且支持 tool calling 的模型
+$env:GAMEPILOT_LLM_PROVIDER = "deepseek"
+$env:GAMEPILOT_LLM_MODEL = "deepseek-chat"
+$env:GAMEPILOT_LLM_API_KEY = [Environment]::GetEnvironmentVariable('GAMEPILOT_LLM_API_KEY', 'User')
+# 可选：显式覆盖默认 endpoint
+# $env:GAMEPILOT_LLM_BASE_URL = "https://api.deepseek.com/chat/completions"
+```
+
+OpenAI API 使用 `GAMEPILOT_LLM_PROVIDER="openai"`、账户可用且支持 Chat Completions tool calling 的 `GAMEPILOT_LLM_MODEL`，以及进程环境中的 `GAMEPILOT_LLM_API_KEY`。两种命名云端 preset 在未覆盖时分别使用官方 Chat Completions endpoint；Codex 桌面/CLI 登录凭据不是 API key。不要在聊天、日志或仓库文件中粘贴密钥。配置只在启动评测时检查，错误会在创建结果目录或启动 Godot 前返回；不会自动切换到其他模型。
+
+自定义兼容服务设置 `GAMEPILOT_LLM_PROVIDER="openai_compatible"`、`GAMEPILOT_LLM_BASE_URL` 和 `GAMEPILOT_LLM_MODEL`，API key 对本地服务可选。报告中的 endpoint 会剥除用户信息、查询参数和 fragment。云端请求强制选择 `step_game` function；Ollama 请求以动态 `repeat` 上限生成严格 JSON Schema，并通过 `options.num_predict` 限制生成长度。单次生成默认最多 768 token，可用 `GAMEPILOT_LLM_MAX_COMPLETION_TOKENS` 设置为 64–8192；每局默认最多 60 次请求，可用 `--max-requests-per-episode` 调整；可选 `--max-tokens-per-episode` 限制服务端报告的 Token 总数，单次请求超时可用 `GAMEPILOT_LLM_TIMEOUT_SECONDS` 设置为 1–600 秒。报告记录任务结果、动作、延迟、失败请求数和服务端 token 用量；API/参数错误及预算耗尽计为无效 episode，不记成游戏失败。最多对格式错误的动作输出修复一次。
+
+可选 `--safety-shield` 运行名为 `llm_safety_shield` 的混合策略：当最近敌人表面距离不超过 64 px，且模型移动方向朝向敌人时，runner 用现有规则策略替换移动方向，保留模型的射击和 repeat。它默认关闭，只在每次模型决策开始时评估；不会保证零碰撞，也不会纠正原地不动、远离或切向移动。轨迹同时记录原始与执行动作及干预原因；对照报告要求 provider/model、代码指纹、任务/seed、调用预算等配置匹配。该策略结合了规则移动与 LLM 决策，结果不能解释为模型本身能力变化。固定 seed 诊断流程见 [Evaluation Protocol](docs/evaluation-protocol.md#optional-movement-shield-diagnostic)。
+
+另有独立的 `--survival-guard` / `llm_survival_guard` 策略，用于评估原地不动与受伤后的移动决策：最近敌人表面距离在 64 px 内时，模型请求原地不动会由规则策略替换移动方向；若上一动作刚造成伤害，且当前动作静止或朝向最近敌人，也会替换移动方向。远离或切向动作保留，射击和 repeat 始终由模型决定。该模式与 `--safety-shield` 互斥，结果、轨迹和配对报告均以独立 policy 记录。它是规则辅助混合策略，不能视为纯模型能力提升。
 
 任务矩阵示例：
 

@@ -9,7 +9,7 @@ flowchart LR
     T[Versioned task JSON] --> G[Task grader]
     G --> R[LLM episode runner]
     O[Godot observation] --> S[State summary]
-    S --> P[Ollama / OpenAI-compatible provider]
+    S --> P[Ollama / DeepSeek / OpenAI / compatible provider]
     P --> V[Strict step_game validation]
     V --> E[Godot PilotEnv]
     E --> O
@@ -23,7 +23,7 @@ flowchart LR
 | Module | Responsibility | Does not own |
 |---|---|---|
 | `gamepilot/tasks.py` | Task schema, canonical hash, deterministic success/failure grading | Model judgment or game simulation |
-| `gamepilot/llm_agent/provider.py` | Ollama and OpenAI-compatible HTTP transport, response parsing, timeout, token usage | Game actions or task outcome |
+| `gamepilot/llm_agent/provider.py` | Ollama, DeepSeek, OpenAI, and custom-compatible HTTP transport, response parsing, timeout, token usage | Game actions or task outcome |
 | `gamepilot/llm_agent/controller.py` | Task prompt, 76-value state summary, tool schema validation, repair and per-episode budgets | Reset, arbitrary code execution, credentials storage |
 | `gamepilot/llm_agent/evaluator.py` | Seeded real-game episode, per-step stop checks, trace and metrics | Model self-reported success |
 | `gamepilot/comparison.py` | Validate task hash and seed alignment across saved runs; report paired outcomes and Wilson intervals | Re-running policies or claiming statistical significance |
@@ -41,7 +41,7 @@ flowchart LR
 ## Reliability and Cost Controls
 
 - Provider timeout: `GAMEPILOT_LLM_TIMEOUT_SECONDS`, between 1 and 600 seconds.
-- Completion length: 768 tokens per provider call by default; `GAMEPILOT_LLM_MAX_COMPLETION_TOKENS` can set 64–8192. Ollama uses `/api/chat` with a JSON Schema action format and `options.num_predict`; the runner parses and validates the action before execution. OpenAI-compatible providers keep native function calling and force the `step_game` tool choice.
+- Completion length: 768 tokens per provider call by default; `GAMEPILOT_LLM_MAX_COMPLETION_TOKENS` can set 64–8192. Ollama uses `/api/chat` with a JSON Schema action format and `options.num_predict`; the runner parses and validates the action before execution. DeepSeek, OpenAI, and custom OpenAI-compatible providers use Chat Completions function calling and force the `step_game` tool choice. Named cloud presets use their official endpoint by default and require `GAMEPILOT_LLM_API_KEY`.
 - Model calls: 60 per episode by default; configurable through `--max-requests-per-episode`.
 - Token budget: optional `--max-tokens-per-episode`, based on provider-reported usage. If a provider omits usage, request limits still apply.
 - Tool repair: one additional model request for malformed arguments, included in request/token accounting.
