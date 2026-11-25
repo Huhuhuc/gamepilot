@@ -6,6 +6,7 @@ import json
 import time
 
 from ..tasks import TaskSpec
+from .context_compression import compress_history
 
 
 SYSTEM_PROMPT = """You control a real 2D survival shooter. You MUST call step_game exactly once and return no prose. The environment verifies task success. Direction indices: 0=stay/no shot, 1=right, 2=down-right, 3=down, 4=down-left, 5=left, 6=up-left, 7=up, 8=up-right; screen y increases downward. move and shoot are direction indices, not counts. repeat is the number of identical game actions and must stay within the supplied limit. Use the current structured observation and bounded recent measured outcomes to complete the objective and preserve health. Missing entities are omitted from the nearest-enemy/pickup lists. Enemy and pickup types use names decoded from game enums."""
@@ -58,7 +59,8 @@ def observation_summary(obs, info: dict) -> dict:
 class TaskAgent:
     def __init__(self, provider, *, max_repeat: int = 60, repair_attempts: int = 1,
                  max_requests_per_episode: int = 60, max_tokens_per_episode: int | None = None,
-                 history_window: int = 4):
+                 history_window: int = 4, history_token_budget: int | None = None,
+                 keep_recent: int = 2):
         if not 1 <= max_repeat <= 120:
             raise ValueError("max_repeat must be between 1 and 120")
         if repair_attempts not in (0, 1):
@@ -69,12 +71,21 @@ class TaskAgent:
             raise ValueError("max_tokens_per_episode must be positive when set")
         if not 0 <= history_window <= 16:
             raise ValueError("history_window must be between 0 and 16")
+        if history_token_budget is not None and (
+                isinstance(history_token_budget, bool)
+                or not isinstance(history_token_budget, int)
+                or history_token_budget < 1):
+            raise ValueError("history_token_budget must be a positive integer when set")
+        if isinstance(keep_recent, bool) or not isinstance(keep_recent, int) or not 0 <= keep_recent <= 16:
+            raise ValueError("keep_recent must be an integer between 0 and 16")
         self.provider = provider
         self.max_repeat = max_repeat
         self.repair_attempts = repair_attempts
         self.max_requests_per_episode = max_requests_per_episode
         self.max_tokens_per_episode = max_tokens_per_episode
         self.history_window = history_window
+        self.history_token_budget = history_token_budget
+        self.keep_recent = keep_recent
         self.reset_episode()
 
     def reset_episode(self):
@@ -108,6 +119,12 @@ class TaskAgent:
                              "task_status": grade["status"], "task_reason": grade["reason"]})
         self.history = self.history[-self.history_window:]
 
+    def _prompt_history(self) -> list[dict] | dict:
+        if self.history_token_budget is None:
+            return self.history
+        return compress_history(self.history, token_budget=self.history_token_budget,
+                               keep_recent=self.keep_recent)
+
     def decide(self, task: TaskSpec, obs, info: dict, *, decision_index: int,
                previous_action: dict | None = None, previous_grade: dict | None = None):
         objectives = [{"type": item.type, "target": item.target} for item in task.objectives]
@@ -117,9 +134,29 @@ class TaskAgent:
                         "decision_index": decision_index,
                         "previous_action": previous_action,
                         "previous_task_status": previous_grade,
-                        "recent_history": self.history,
+                        "recent_history": self._prompt_history(),
                         "state": observation_summary(obs, info),
                         "tool_limits": {"max_repeat": self.max_repeat}}
+        history_compression = None
+        metrics = None
+        if self.history_token_budget is not None:
+            history_compression = request_data["recent_history"]
+            request_data["recent_history"] = (
+                {key: history_compression[key]
+                 for key in ("kept_recent", "summaries", "key_events")}
+                if history_compression["summaries"] or history_compression["key_events"]
+                else history_compression["kept_recent"])
+            metrics = {"history_tokens_before": history_compression["estimated_tokens_before"],
+                       "history_tokens_after": history_compression["estimated_tokens_after"]}
+            metrics["history_tokens_saved"] = max(
+                0, metrics["history_tokens_before"] - metrics["history_tokens_after"])
+            for key, value in metrics.items():
+                self.usage[key] = self.usage.get(key, 0) + value
+            self.usage["history_over_budget_decisions"] = (
+                self.usage.get("history_over_budget_decisions", 0)
+                + int(history_compression["over_budget"]))
+            self.usage["history_items_dropped"] = (
+                self.usage.get("history_items_dropped", 0) + history_compression["dropped_items"])
         messages = [{"role": "system", "content": SYSTEM_PROMPT},
                     {"role": "user", "content": json.dumps(request_data, ensure_ascii=False)}]
         total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "latency_seconds": 0.0}
@@ -148,6 +185,12 @@ class TaskAgent:
                 raise AgentDecisionError("token_budget_exhausted")
             action, error = self._validate(response.tool_name, response.arguments)
             if error is None:
+                if history_compression is not None:
+                    return action, {**total_usage, "latency_seconds": total_usage["latency_seconds"],
+                                    "repair_attempts": attempt,
+                                    **metrics,
+                                    "history_over_budget": history_compression["over_budget"],
+                                    "history_items_dropped": history_compression["dropped_items"]}
                 return action, {**total_usage, "latency_seconds": total_usage["latency_seconds"],
                                 "repair_attempts": attempt}
             if attempt == self.repair_attempts:

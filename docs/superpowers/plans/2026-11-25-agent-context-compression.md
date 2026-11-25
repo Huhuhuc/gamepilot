@@ -125,7 +125,7 @@ Run: `..\.venv\Scripts\python.exe -m pytest tests\test_context_compression.py te
 
 Run: `..\.venv\Scripts\python.exe -m pytest -q`
 
-- [ ] **Step 3: Review only task changes and check whitespace**
+- [x] **Step 3: Review only task changes and check whitespace**
 
 Run `git diff --check`, inspect diffs for `controller.py` and confirm its pre-existing edits remain present, and inspect status to ensure unrelated dirty files were not staged or changed by this task.
 
