@@ -15,6 +15,7 @@ from .policies import rule_action
 from .tasks import TASK_DIR, TaskSpec, grade_task, load_tasks
 from .llm_agent.controller import TaskAgent
 from .llm_agent.evaluator import evaluate_task_agent
+from .llm_agent.safety import DANGER_RADIUS_PX
 from .llm_agent.provider import ChatProvider, ProviderSettings
 from .comparison import compare_task_runs, write_comparison
 
@@ -348,13 +349,19 @@ def main():
     llm.add_argument("--max-requests-per-episode", type=int, default=60)
     llm.add_argument("--max-tokens-per-episode", type=int)
     llm.add_argument("--history-window", type=int, default=4)
+    movement_mode = llm.add_mutually_exclusive_group()
+    movement_mode.add_argument("--safety-shield", action="store_true",
+                     help="movement-only rule shield; hybrid policy, not pure LLM")
+    movement_mode.add_argument("--survival-guard", action="store_true",
+                     help="intervene on stationary or post-damage unsafe movement")
     llm.add_argument("--visible", action="store_true")
     llm.add_argument("--output", required=True)
     paired = commands.add_parser("compare-task-runs")
-    paired.add_argument("--baseline", required=True, help="evaluate-tasks results.json")
+    paired.add_argument("--baseline", required=True, help="task evaluation results.json")
     paired.add_argument("--llm", required=True, help="evaluate-llm results.json")
     paired.add_argument("--task-id", required=True)
-    paired.add_argument("--baseline-policy", choices=["random", "rule", "ppo"], default="rule")
+    paired.add_argument("--baseline-policy", choices=["random", "rule", "ppo", "llm", "llm_safety_shield", "llm_survival_guard"], default="rule")
+    paired.add_argument("--llm-policy", choices=["llm", "llm_safety_shield", "llm_survival_guard"], default="llm")
     paired.add_argument("--output", required=True)
     args = parser.parse_args()
     if args.command == "train":
@@ -386,6 +393,11 @@ def main():
             max_tokens_per_episode=args.max_tokens_per_episode,
             history_window=args.history_window)
         result = {"provider": settings.provider, "model": settings.model,
+            "policy": ("llm_survival_guard" if args.survival_guard else
+                       "llm_safety_shield" if args.safety_shield else "llm"),
+            "safety_shield": args.safety_shield, "survival_guard": args.survival_guard,
+            "shield_danger_radius_px": DANGER_RADIUS_PX,
+            "survival_guard_danger_radius_px": DANGER_RADIUS_PX,
             "base_url": settings.safe_base_url, "code_sha256": fingerprint(),
             "created_at": datetime.now(timezone.utc).isoformat(),
             "request_budget_per_episode": args.max_requests_per_episode,
@@ -399,7 +411,8 @@ def main():
             count = args.episodes if args.episodes is not None else task.episodes
             if start + count - 1 > 2**31 - 1: raise ValueError("evaluation seed range exceeds 32-bit integer limit")
             record = evaluate_task_agent(agent, task, seeds=range(start, start + count),
-                visible=args.visible, trace_directory=output / "traces")
+                visible=args.visible, trace_directory=output / "traces",
+                safety_shield=args.safety_shield, survival_guard=args.survival_guard)
             result["tasks"].append(record)
             (output / "results.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
             print(json.dumps({k: v for k, v in record.items() if k != "rows"}, ensure_ascii=False), flush=True)
@@ -407,7 +420,10 @@ def main():
             columns = ["task_id", "task_version", "task_sha256", "seed", "task_status", "task_reason",
                 "execution_error", "task_completed_at", "outcome", "seconds", "health", "damage", "kills",
                 "pickups_collected", "reward", "prompt_tokens", "completion_tokens", "model_requests",
-                "repair_attempts", "model_latency_seconds", "wall_seconds"]
+                "repair_attempts", "model_latency_seconds", "wall_seconds", "policy",
+                "llm_decisions", "shield_interventions", "shield_intervention_rate",
+                "survival_guard_interventions", "survival_guard_intervention_rate",
+                "movement_interventions", "movement_intervention_rate"]
             writer = csv.DictWriter(file, fieldnames=columns, extrasaction="ignore")
             writer.writeheader()
             for record in result["tasks"]:
@@ -421,18 +437,20 @@ def main():
                 f'<td>{record["successes"]}/{record["eligible_episodes"]} ({success_rate})</td>'
                 f'<td>{record["invalid_episodes"]}</td><td>{html.escape(invalid_reasons)}</td>'
                 f'<td>{record["mean_model_latency_seconds"]:.2f}s</td>'
-                f'<td>{record["total_model_requests"]}</td><td>{record["total_prompt_tokens"] + record["total_completion_tokens"]}</td></tr>')
+                f'<td>{record["total_model_requests"]}</td><td>{record["total_prompt_tokens"] + record["total_completion_tokens"]}</td>'
+                f'<td>{record["total_movement_interventions"]}/{record["total_llm_decisions"]} ({record["movement_intervention_rate"]:.1%})</td></tr>')
         report = ('<!doctype html><html lang="zh"><meta charset="utf-8"><title>GamePilot LLM Agent</title>'
             '<style>body{background:#f5f0e8;color:#25221e;font:16px system-ui;margin:48px auto;max-width:1050px;padding:20px}'
             'h1{border-left:5px solid #c56b32;padding-left:16px}table{width:100%;border-collapse:collapse}'
             'td,th{text-align:left;padding:12px;border-bottom:1px solid #d5ccc0}</style>'
             f'<h1>GamePilot · LLM 游戏任务 Agent</h1><p>Provider: {html.escape(settings.provider)} · Model: {html.escape(settings.model)}</p>'
-            '<table><tr><th>任务</th><th>成功率</th><th>无效局</th><th>无效原因</th><th>模型延迟</th><th>请求数</th><th>Token 数</th></tr>'
+            f'<p>Policy: {result["policy"]} · 移动干预半径：{DANGER_RADIUS_PX:g} px；规则辅助策略为模型与规则混合策略。</p>'
+            '<table><tr><th>任务</th><th>成功率</th><th>无效局</th><th>无效原因</th><th>模型延迟</th><th>请求数</th><th>Token 数</th><th>干预/决策</th></tr>'
             + ''.join(rows) + '</table><p>无效局不计入成功率；成绩由游戏事件和任务 grader 决定。逐局数据见 episodes.csv / results.json。</p></html>')
         (output / "report.html").write_text(report, encoding="utf-8")
     elif args.command == "compare-task-runs":
         result = compare_task_runs(args.baseline, args.llm, task_id=args.task_id,
-                                   baseline_policy=args.baseline_policy)
+                                   baseline_policy=args.baseline_policy, llm_policy=args.llm_policy)
         write_comparison(result, args.output)
         print(json.dumps({key: value for key, value in result.items() if key != "episodes"},
                          ensure_ascii=False), flush=True)

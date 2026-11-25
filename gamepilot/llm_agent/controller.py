@@ -6,9 +6,10 @@ import json
 import time
 
 from ..tasks import TaskSpec
+from .context_compression import compress_history
 
 
-SYSTEM_PROMPT = """You control a real 2D survival shooter. You MUST call step_game exactly once and return no prose. The environment verifies task success. Direction indices: 0=stay/no shot, 1=right, 2=down-right, 3=down, 4=down-left, 5=left, 6=up-left, 7=up, 8=up-right; screen y increases downward. move and shoot are direction indices, not counts. 0 means do not move or fire. Each visible enemy includes aim_direction: the correct shoot index toward that enemy. Each visible pickup includes move_direction toward it. For a kill objective with a visible enemy, shoot using its aim_direction; do not choose 0. repeat is a batch of identical game actions, not a wait duration. To limit model round trips, usually choose the largest safe repeat allowed by tool_limits; choose a shorter batch only when the current state calls for a near-term reaction. The runner checks the task and terminal state after every individual game action and stops the batch immediately when needed. Use the current structured observation and bounded recent measured outcomes to complete the objective and preserve health. Missing entities are omitted from the nearest-enemy/pickup lists. Enemy and pickup types use names decoded from game enums."""
+SYSTEM_PROMPT = """You control a real 2D survival shooter. You MUST call step_game exactly once and return no prose. The environment verifies task success. Direction indices: 0=stay/no shot, 1=right, 2=down-right, 3=down, 4=down-left, 5=left, 6=up-left, 7=up, 8=up-right; screen y increases downward. move and shoot are direction indices, not counts. 0 means do not move or fire. Each visible enemy includes aim_direction: the correct shoot index toward that enemy, and escape_direction: the direction away from it. Each visible pickup includes move_direction toward it. For a kill objective with a visible enemy, shoot using its aim_direction; do not choose 0. Do not remain still while a threat is close. If recent_history shows damage increased or health fell, move using the nearest enemy's escape_direction and reassess; do not repeat the same action that caused damage. repeat is a batch of identical game actions, not a wait duration. To limit model round trips, usually choose the largest safe repeat allowed by tool_limits; choose a shorter batch only when the current state calls for a near-term reaction. The runner checks the task and terminal state after every individual game action and stops the batch immediately when needed. A new damage event also ends the current batch and returns the updated state for replanning. Use the current structured observation and bounded recent measured outcomes to complete the objective and preserve health. Missing entities are omitted from the nearest-enemy/pickup lists. Enemy and pickup types use names decoded from game enums."""
 ENEMY_TYPES = {0: "basic", 1: "shelled", 2: "fast_small", 3: "bomber"}
 PICKUP_TYPES = {0: "speed", 1: "rapid_fire", 2: "spiral_shot"}
 
@@ -19,6 +20,10 @@ def _direction_index(dx: float, dy: float) -> int:
     return {(0, 0): 0, (1, 0): 1, (1, 1): 2, (0, 1): 3,
             (-1, 1): 4, (-1, 0): 5, (-1, -1): 6, (0, -1): 7,
             (1, -1): 8}[(horizontal, vertical)]
+
+
+def _opposite_direction(direction: int) -> int:
+    return {0: 0, 1: 5, 2: 6, 3: 7, 4: 8, 5: 1, 6: 2, 7: 3, 8: 4}[direction]
 
 
 @dataclass(frozen=True)
@@ -42,7 +47,9 @@ def observation_summary(obs, info: dict) -> dict:
     for index in range(6):
         row = values[12 + 8 * index:20 + 8 * index]
         if row[6] > 0.5:
-            enemies.append({"relative_xy": row[0:2], "aim_direction": _direction_index(row[0], row[1]),
+            aim_direction = _direction_index(row[0], row[1])
+            enemies.append({"relative_xy": row[0:2], "aim_direction": aim_direction,
+                            "escape_direction": _opposite_direction(aim_direction),
                             "relative_velocity": row[2:4],
                             "health_fraction": row[4],
                             "type": ENEMY_TYPES.get(round(row[5] * 3), "unknown"),
@@ -67,7 +74,8 @@ def observation_summary(obs, info: dict) -> dict:
 class TaskAgent:
     def __init__(self, provider, *, max_repeat: int = 60, repair_attempts: int = 1,
                  max_requests_per_episode: int = 60, max_tokens_per_episode: int | None = None,
-                 history_window: int = 4):
+                 history_window: int = 4, history_token_budget: int | None = None,
+                 keep_recent: int = 2):
         if not 1 <= max_repeat <= 120:
             raise ValueError("max_repeat must be between 1 and 120")
         if repair_attempts not in (0, 1):
@@ -78,12 +86,21 @@ class TaskAgent:
             raise ValueError("max_tokens_per_episode must be positive when set")
         if not 0 <= history_window <= 16:
             raise ValueError("history_window must be between 0 and 16")
+        if history_token_budget is not None and (
+                isinstance(history_token_budget, bool)
+                or not isinstance(history_token_budget, int)
+                or history_token_budget < 1):
+            raise ValueError("history_token_budget must be a positive integer when set")
+        if isinstance(keep_recent, bool) or not isinstance(keep_recent, int) or not 0 <= keep_recent <= 16:
+            raise ValueError("keep_recent must be an integer between 0 and 16")
         self.provider = provider
         self.max_repeat = max_repeat
         self.repair_attempts = repair_attempts
         self.max_requests_per_episode = max_requests_per_episode
         self.max_tokens_per_episode = max_tokens_per_episode
         self.history_window = history_window
+        self.history_token_budget = history_token_budget
+        self.keep_recent = keep_recent
         self.reset_episode()
 
     def reset_episode(self):
@@ -101,21 +118,34 @@ class TaskAgent:
                 "nearest_pickup_types": [pickup["type"] for pickup in state["nearest_pickups"]]}
 
     def record_transition(self, *, before_obs, before_info, action, after_obs, after_info,
-                          grade, executed_repeat):
+                          grade, executed_repeat, executed_action=None):
         if self.history_window == 0:
             return
+        measured_action = executed_action or action
         before = self._memory_snapshot(before_obs, before_info)
         after = self._memory_snapshot(after_obs, after_info)
         deltas = {}
         for key in ("seconds", "health", "damage", "kills", "pickups_collected"):
             if isinstance(before[key], (int, float)) and isinstance(after[key], (int, float)):
                 deltas[key] = after[key] - before[key]
-        self.history.append({"action": {"move": action.move, "shoot": action.shoot,
+        self.history.append({"action": {"move": measured_action.move,
+                                         "shoot": measured_action.shoot,
                                          "requested_repeat": action.repeat,
                                          "executed_repeat": executed_repeat},
                              "before": before, "after": after, "delta": deltas,
                              "task_status": grade["status"], "task_reason": grade["reason"]})
+        if executed_action is not None:
+            self.history[-1]["raw_action"] = {"move": action.move, "shoot": action.shoot,
+                                               "requested_repeat": action.repeat}
         self.history = self.history[-self.history_window:]
+
+    def _prompt_history(self) -> list[dict] | dict:
+        if self.history_token_budget is not None:
+            return compress_history(self.history, token_budget=self.history_token_budget,
+                                    keep_recent=self.keep_recent)
+        fields = ("action", "raw_action", "delta", "task_status", "task_reason")
+        return [{key: entry[key] for key in fields if key in entry}
+                for entry in self.history]
 
     def decide(self, task: TaskSpec, obs, info: dict, *, decision_index: int,
                previous_action: dict | None = None, previous_grade: dict | None = None):
@@ -126,9 +156,28 @@ class TaskAgent:
                         "decision_index": decision_index,
                         "previous_action": previous_action,
                         "previous_task_status": previous_grade,
-                        "recent_history": self.history,
+                        "recent_history": self._prompt_history(),
                         "state": observation_summary(obs, info),
                         "tool_limits": {"max_repeat": self.max_repeat}}
+        history_compression = None
+        if self.history_token_budget is not None:
+            history_compression = request_data["recent_history"]
+            request_data["recent_history"] = (
+                {key: history_compression[key]
+                 for key in ("kept_recent", "summaries", "key_events")}
+                if history_compression["summaries"] or history_compression["key_events"]
+                else history_compression["kept_recent"])
+            metrics = {"history_tokens_before": history_compression["estimated_tokens_before"],
+                       "history_tokens_after": history_compression["estimated_tokens_after"]}
+            metrics["history_tokens_saved"] = max(
+                0, metrics["history_tokens_before"] - metrics["history_tokens_after"])
+            for key, value in metrics.items():
+                self.usage[key] = self.usage.get(key, 0) + value
+            self.usage["history_over_budget_decisions"] = (
+                self.usage.get("history_over_budget_decisions", 0)
+                + int(history_compression["over_budget"]))
+            self.usage["history_items_dropped"] = (
+                self.usage.get("history_items_dropped", 0) + history_compression["dropped_items"])
         messages = [{"role": "system", "content": SYSTEM_PROMPT},
                     {"role": "user", "content": json.dumps(request_data, ensure_ascii=False)}]
         total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "latency_seconds": 0.0}
@@ -157,6 +206,14 @@ class TaskAgent:
                 raise AgentDecisionError("token_budget_exhausted")
             action, error = self._validate(response.tool_name, response.arguments)
             if error is None:
+                if history_compression is not None:
+                    return action, {**total_usage, "latency_seconds": total_usage["latency_seconds"],
+                                    "repair_attempts": attempt,
+                                    "history_tokens_before": metrics["history_tokens_before"],
+                                    "history_tokens_after": metrics["history_tokens_after"],
+                                    "history_tokens_saved": metrics["history_tokens_saved"],
+                                    "history_over_budget": history_compression["over_budget"],
+                                    "history_items_dropped": history_compression["dropped_items"]}
                 return action, {**total_usage, "latency_seconds": total_usage["latency_seconds"],
                                 "repair_attempts": attempt}
             if attempt == self.repair_attempts:

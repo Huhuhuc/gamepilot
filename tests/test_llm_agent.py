@@ -202,6 +202,134 @@ def test_provider_settings_require_model_and_never_default_api_key(monkeypatch):
         ProviderSettings.from_env()
 
 
+@pytest.mark.parametrize("provider,default_url", [
+    ("ollama", "http://127.0.0.1:11434"),
+    ("deepseek", "https://api.deepseek.com/chat/completions"),
+    ("openai", "https://api.openai.com/v1/chat/completions"),
+])
+def test_named_provider_settings_defaults_and_override(monkeypatch, provider, default_url):
+    monkeypatch.setenv("GAMEPILOT_LLM_PROVIDER", provider)
+    monkeypatch.setenv("GAMEPILOT_LLM_MODEL", "explicit-model")
+    monkeypatch.delenv("GAMEPILOT_LLM_BASE_URL", raising=False)
+    monkeypatch.setenv("GAMEPILOT_LLM_API_KEY", "test-secret")
+    settings = ProviderSettings.from_env()
+    assert settings.provider == provider
+    assert settings.model == "explicit-model"
+    assert settings.base_url == default_url
+
+    monkeypatch.setenv("GAMEPILOT_LLM_BASE_URL", "https://gateway.example/v1/")
+    assert ProviderSettings.from_env().base_url == "https://gateway.example/v1"
+
+
+def test_openai_compatible_requires_explicit_base_url(monkeypatch):
+    monkeypatch.setenv("GAMEPILOT_LLM_PROVIDER", "openai_compatible")
+    monkeypatch.setenv("GAMEPILOT_LLM_MODEL", "explicit-model")
+    monkeypatch.delenv("GAMEPILOT_LLM_BASE_URL", raising=False)
+    with pytest.raises(ValueError, match="BASE_URL"):
+        ProviderSettings.from_env()
+
+
+@pytest.mark.parametrize("provider", ["deepseek", "openai"])
+def test_named_cloud_providers_require_nonempty_key(monkeypatch, provider):
+    monkeypatch.setenv("GAMEPILOT_LLM_PROVIDER", provider)
+    monkeypatch.setenv("GAMEPILOT_LLM_MODEL", "explicit-model")
+    monkeypatch.delenv("GAMEPILOT_LLM_API_KEY", raising=False)
+    with pytest.raises(ValueError, match="API_KEY") as raised:
+        ProviderSettings.from_env()
+    assert "test-secret" not in str(raised.value)
+    monkeypatch.setenv("GAMEPILOT_LLM_API_KEY", "   ")
+    with pytest.raises(ValueError, match="API_KEY"):
+        ProviderSettings.from_env()
+
+
+def test_unknown_provider_error_does_not_echo_value(monkeypatch):
+    monkeypatch.setenv("GAMEPILOT_LLM_PROVIDER", "private-provider-value")
+    with pytest.raises(ValueError) as raised:
+        ProviderSettings.from_env()
+    assert "private-provider-value" not in str(raised.value)
+
+
+@pytest.mark.parametrize("provider,endpoint", [
+    ("deepseek", "https://api.deepseek.com/chat/completions"),
+    ("openai", "https://api.openai.com/v1/chat/completions"),
+])
+def test_named_cloud_provider_uses_function_calling_and_usage(monkeypatch, provider, endpoint):
+    from io import BytesIO
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return BytesIO(json.dumps({"choices": [{"message": {"role": "assistant",
+                "tool_calls": [{"id": "call_1", "type": "function", "function": {
+                    "name": "step_game", "arguments": '{"move":2,"shoot":8,"repeat":3}'}}]}}],
+                "usage": {"prompt_tokens": 17, "completion_tokens": 5}}).encode()).getvalue()
+
+    seen = {}
+
+    def fake_urlopen(request, timeout):
+        seen["url"] = request.full_url
+        seen["headers"] = dict(request.header_items())
+        seen["body"] = json.loads(request.data)
+        seen["timeout"] = timeout
+        return FakeResponse()
+
+    monkeypatch.setenv("GAMEPILOT_LLM_PROVIDER", provider)
+    monkeypatch.setenv("GAMEPILOT_LLM_MODEL", "cloud-model")
+    monkeypatch.setenv("GAMEPILOT_LLM_API_KEY", "unit-test-secret")
+    monkeypatch.delenv("GAMEPILOT_LLM_BASE_URL", raising=False)
+    monkeypatch.setattr("gamepilot.llm_agent.provider.urllib.request.urlopen", fake_urlopen)
+
+    settings = ProviderSettings.from_env()
+    result = ChatProvider(settings).call_tool([{"role": "user", "content": "test"}], max_repeat=7)
+
+    assert seen["url"] == endpoint
+    assert seen["headers"]["Authorization"] == "Bearer unit-test-secret"
+    assert seen["body"]["model"] == "cloud-model"
+    assert seen["body"]["tool_choice"] == {"type": "function", "function": {"name": "step_game"}}
+    schema = seen["body"]["tools"][0]["function"]["parameters"]
+    assert schema["additionalProperties"] is False
+    assert schema["properties"]["move"] == {"type": "integer", "minimum": 0, "maximum": 8}
+    assert schema["properties"]["shoot"] == {"type": "integer", "minimum": 0, "maximum": 8}
+    assert schema["properties"]["repeat"]["maximum"] == 7
+    assert seen["body"]["max_tokens"] == 768
+    assert seen["body"]["stream"] is False
+    assert result.arguments == {"move": 2, "shoot": 8, "repeat": 3}
+    assert result.usage == {"prompt_tokens": 17, "completion_tokens": 5}
+
+
+def test_named_cloud_preset_override_path_rules(fake_http, monkeypatch):
+    ResponseHandler.envelope = {"choices": [{"message": {"role": "assistant", "tool_calls": [{
+        "id": "call_1", "type": "function", "function": {"name": "step_game",
+        "arguments": '{"move":0,"shoot":0,"repeat":1}'}}]}}]}
+    monkeypatch.setenv("GAMEPILOT_LLM_PROVIDER", "deepseek")
+    monkeypatch.setenv("GAMEPILOT_LLM_MODEL", "model")
+    monkeypatch.setenv("GAMEPILOT_LLM_API_KEY", "test-key")
+    monkeypatch.setenv("GAMEPILOT_LLM_BASE_URL", fake_http + "/v1")
+    ChatProvider(ProviderSettings.from_env()).call_tool([], max_repeat=5)
+    assert ResponseHandler.seen["path"] == "/v1/chat/completions"
+
+
+@pytest.mark.parametrize("provider,expected_path", [
+    ("deepseek", "/chat/completions"),
+    ("openai", "/v1/chat/completions"),
+])
+def test_named_cloud_root_override_uses_provider_path(fake_http, monkeypatch, provider, expected_path):
+    ResponseHandler.envelope = {"choices": [{"message": {"role": "assistant", "tool_calls": [{
+        "id": "call_1", "type": "function", "function": {"name": "step_game",
+        "arguments": '{"move":0,"shoot":0,"repeat":1}'}}]}}]}
+    monkeypatch.setenv("GAMEPILOT_LLM_PROVIDER", provider)
+    monkeypatch.setenv("GAMEPILOT_LLM_MODEL", "model")
+    monkeypatch.setenv("GAMEPILOT_LLM_API_KEY", "test-key")
+    monkeypatch.setenv("GAMEPILOT_LLM_BASE_URL", fake_http)
+    ChatProvider(ProviderSettings.from_env()).call_tool([], max_repeat=5)
+    assert ResponseHandler.seen["path"] == expected_path
+
+
 def test_provider_safe_url_drops_userinfo_and_query_secrets():
     settings = ProviderSettings("openai_compatible", "model",
         "https://user:password@example.test:9443/v1?token=private#fragment")
@@ -221,6 +349,7 @@ def test_observation_summary_decodes_game_enemy_and_pickup_types():
     summary = observation_summary(obs, {})
     assert summary["nearest_enemies"][0]["type"] == "shelled"
     assert summary["nearest_enemies"][0]["aim_direction"] == 8
+    assert summary["nearest_enemies"][0]["escape_direction"] == 4
     assert summary["nearest_pickups"][0]["type"] == "rapid_fire"
     assert summary["nearest_pickups"][0]["move_direction"] == 4
 
@@ -308,6 +437,9 @@ def test_recent_action_memory_is_bounded_structured_and_cleared_between_episodes
     assert history[-1]["delta"]["kills"] == 1
     assert history[-1]["action"] == {"move": 1, "shoot": 3,
                                       "requested_repeat": 1, "executed_repeat": 1}
+    assert "before" not in history[-1] and "after" not in history[-1]
+    assert "before" in agent.history[-1] and "after" in agent.history[-1]
+    assert len(json.dumps(history)) < len(json.dumps(agent.history))
     assert "reasoning" not in json.dumps(history).lower()
     agent.reset_episode()
     assert agent.history == []
@@ -336,6 +468,250 @@ def test_agent_prompt_explains_action_batch_and_firing_semantics():
     assert "largest safe repeat" in prompt
     assert "checks the task and terminal state after every individual game action" in prompt
     assert "shoot using its aim_direction" in prompt
+    assert "new damage event also ends the current batch" in prompt
+
+
+def test_damage_interrupts_batch_and_agent_replans_from_updated_state(tmp_path, monkeypatch):
+    class FakeEnv:
+        def __init__(self, **_kwargs):
+            self.steps = 0
+
+        def reset(self, *, seed):
+            obs = np.zeros(76, dtype=np.float32)
+            obs[12] = 0.5
+            obs[12 + 6] = 1
+            return obs, {"seed": seed, "seconds": 0.0, "health": 5,
+                         "damage": 0, "kills": 0, "pickups_collected": 0,
+                         "outcome": "running"}
+
+        def step(self, _action):
+            self.steps += 1
+            obs = np.zeros(76, dtype=np.float32)
+            obs[12] = 0.5
+            obs[12 + 6] = 1
+            if self.steps == 1:
+                info = {"seconds": 1.0, "health": 5, "damage": 0,
+                        "kills": 0, "pickups_collected": 0, "outcome": "running"}
+                return obs, 0.0, False, False, info
+            if self.steps == 2:
+                info = {"seconds": 2.0, "health": 4, "damage": 1,
+                        "kills": 0, "pickups_collected": 0, "outcome": "running"}
+                return obs, 0.0, False, False, info
+            info = {"seconds": 3.0, "health": 4, "damage": 1,
+                    "kills": 20, "pickups_collected": 0, "outcome": "success",
+                    "is_success": True}
+            return obs, 0.0, True, False, info
+
+        def close(self):
+            pass
+
+    class ReplanningProvider:
+        def __init__(self):
+            self.payloads = []
+
+        def call_tool(self, messages, *, max_repeat):
+            self.payloads.append(json.loads(messages[-1]["content"]))
+            action = {"move": 0, "shoot": 2, "repeat": max_repeat} if len(self.payloads) == 1 else {
+                "move": 5, "shoot": 2, "repeat": max_repeat}
+            return ChatResult("step_game", action, {"role": "assistant", "content": ""},
+                              {"prompt_tokens": 1, "completion_tokens": 1})
+
+    monkeypatch.setattr("gamepilot.llm_agent.evaluator.PilotEnv", FakeEnv)
+    provider = ReplanningProvider()
+    task = load_task(TASK_DIR / "kill_target.json")
+    trace_path = tmp_path / "damage-interrupt.json"
+    row = evaluate_episode(TaskAgent(provider, max_repeat=60), task, seed=2000,
+                           trace_path=trace_path)
+
+    assert row["task_status"] == "success"
+    trace = json.loads(trace_path.read_text(encoding="utf-8"))
+    assert trace["decisions"][0]["executed_repeat"] == 2
+    assert trace["decisions"][0]["batch_stop_reason"] == "damage_taken"
+    assert trace["decisions"][1]["batch_stop_reason"] == "objectives_met"
+    assert provider.payloads[1]["recent_history"][-1]["delta"]["damage"] == 1
+    assert provider.payloads[1]["state"]["nearest_enemies"][0]["escape_direction"] == 5
+
+
+def _install_shield_test_env(monkeypatch):
+    executed_actions = []
+
+    class FakeEnv:
+        def __init__(self, **_kwargs):
+            pass
+
+        def reset(self, *, seed):
+            obs = np.zeros(76, dtype=np.float32)
+            obs[12] = 78.0 / 256.0
+            obs[18] = 1.0
+            obs[19] = 8.0 / 64.0
+            obs[68:76] = 1.0
+            return obs, {"seed": seed, "seconds": 0.0, "health": 5,
+                         "damage": 0, "kills": 0, "pickups_collected": 0,
+                         "outcome": "running"}
+
+        def step(self, action):
+            executed_actions.append(list(action))
+            info = {"seconds": 1.0, "health": 5, "damage": 0,
+                    "kills": 20, "pickups_collected": 0, "outcome": "success",
+                    "is_success": True}
+            return np.zeros(76, dtype=np.float32), 0.0, True, False, info
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("gamepilot.llm_agent.evaluator.PilotEnv", FakeEnv)
+    return executed_actions
+
+
+def test_evaluate_episode_records_raw_and_shielded_actions(tmp_path, monkeypatch):
+    class TowardThreatProvider:
+        def call_tool(self, *_args, **_kwargs):
+            return ChatResult("step_game", {"move": 1, "shoot": 8, "repeat": 3},
+                {"role": "assistant", "content": ""},
+                {"prompt_tokens": 2, "completion_tokens": 1})
+
+    executed_actions = _install_shield_test_env(monkeypatch)
+    task = load_task(TASK_DIR / "kill_target.json")
+    trace_path = tmp_path / "shielded.json"
+
+    row = evaluate_episode(TaskAgent(TowardThreatProvider(), max_repeat=3), task,
+        seed=2000, trace_path=trace_path, safety_shield=True)
+
+    trace = json.loads(trace_path.read_text(encoding="utf-8"))
+    decision = trace["decisions"][0]
+    assert row["task_status"] == "success"
+    assert row["policy"] == "llm_safety_shield"
+    assert executed_actions == [[5, 8]]
+    assert decision["raw_action"] == {"move": 1, "shoot": 8, "repeat": 3}
+    assert decision["executed_action"] == {"move": 5, "shoot": 8, "repeat": 3}
+    assert decision["shield_intervened"] is True
+    assert decision["shield_reason"] == "near_threat_moving_toward_enemy"
+    assert trace["recent_action_outcomes"][-1]["action"]["move"] == 5
+    assert trace["recent_action_outcomes"][-1]["raw_action"]["move"] == 1
+
+
+def test_evaluate_episode_records_survival_guard_override(tmp_path, monkeypatch):
+    class StationaryProvider:
+        def call_tool(self, *_args, **_kwargs):
+            return ChatResult("step_game", {"move": 0, "shoot": 8, "repeat": 3}, {}, {})
+
+    executed_actions = _install_shield_test_env(monkeypatch)
+    monkeypatch.setattr("gamepilot.llm_agent.safety.rule_action", lambda _obs: np.array([5, 8]))
+    trace_path = tmp_path / "survival-guard.json"
+    row = evaluate_episode(TaskAgent(StationaryProvider()),
+        load_task(TASK_DIR / "kill_target.json"), seed=2000,
+        trace_path=trace_path, survival_guard=True)
+
+    trace = json.loads(trace_path.read_text(encoding="utf-8"))
+    decision = trace["decisions"][0]
+    assert row["policy"] == "llm_survival_guard"
+    assert executed_actions == [[5, 8]]
+    assert decision["raw_action"] == {"move": 0, "shoot": 8, "repeat": 3}
+    assert decision["executed_action"] == {"move": 5, "shoot": 8, "repeat": 3}
+    assert decision["survival_guard_intervened"] is True
+    assert decision["survival_guard_reason"] == "near_threat_stationary_request"
+    assert row["survival_guard_interventions"] == 1
+    assert row["movement_interventions"] == 1
+
+
+def test_survival_guard_uses_only_immediately_previous_damage_event(tmp_path, monkeypatch):
+    class DamageEnv:
+        def __init__(self, **_kwargs):
+            self.steps = 0
+
+        def reset(self, *, seed):
+            obs = np.zeros(76, dtype=np.float32)
+            obs[12] = 78.0 / 256.0
+            obs[18] = 1.0
+            obs[19] = 8.0 / 64.0
+            obs[68:76] = 1.0
+            return obs, {"seed": seed, "seconds": 0.0, "health": 5,
+                "damage": 0, "kills": 0, "pickups_collected": 0, "outcome": "running"}
+
+        def step(self, _action):
+            self.steps += 1
+            obs = np.zeros(76, dtype=np.float32)
+            obs[12] = 78.0 / 256.0
+            obs[18] = 1.0
+            obs[19] = 8.0 / 64.0
+            if self.steps == 1:
+                info = {"seconds": 1.0, "health": 4, "damage": 1, "kills": 0,
+                    "pickups_collected": 0, "outcome": "running"}
+                return obs, 0.0, False, False, info
+            info = {"seconds": 2.0, "health": 4, "damage": 1, "kills": 20,
+                "pickups_collected": 0, "outcome": "success", "is_success": True}
+            return obs, 0.0, True, False, info
+
+        def close(self):
+            pass
+
+    class SequenceProvider:
+        actions = [GameAction(5, 8, 1), GameAction(1, 8, 1)]
+        def __init__(self):
+            self.calls = 0
+        def call_tool(self, *_args, **_kwargs):
+            action = self.actions[self.calls]
+            self.calls += 1
+            return ChatResult("step_game", action.__dict__, {}, {})
+
+    monkeypatch.setattr("gamepilot.llm_agent.evaluator.PilotEnv", DamageEnv)
+    monkeypatch.setattr("gamepilot.llm_agent.safety.rule_action", lambda _obs: np.array([5, 2]))
+    path = tmp_path / "damage-guard.json"
+    row = evaluate_episode(TaskAgent(SequenceProvider()), load_task(TASK_DIR / "kill_target.json"),
+        seed=2000, trace_path=path, survival_guard=True)
+    trace = json.loads(path.read_text(encoding="utf-8"))
+
+    assert row["task_status"] == "success"
+    assert row["survival_guard_interventions"] == 1
+    assert trace["decisions"][0]["survival_guard_intervened"] is False
+    assert trace["decisions"][1]["survival_guard_intervened"] is True
+    assert trace["decisions"][1]["survival_guard_reason"] == "recent_damage_moving_toward_threat"
+    assert trace["decisions"][1]["executed_action"] == {"move": 5, "shoot": 8, "repeat": 1}
+
+
+def test_evaluate_episode_rejects_multiple_movement_overrides():
+    task = load_task(TASK_DIR / "kill_target.json")
+    with pytest.raises(ValueError, match="only one movement override"):
+        evaluate_episode(TaskAgent(object()), task, seed=2000,
+                         safety_shield=True, survival_guard=True)
+
+
+def test_evaluate_task_agent_aggregates_shield_interventions(tmp_path, monkeypatch):
+    class TowardThreatProvider:
+        def call_tool(self, *_args, **_kwargs):
+            return ChatResult("step_game", {"move": 1, "shoot": 8, "repeat": 3},
+                {"role": "assistant", "content": ""},
+                {"prompt_tokens": 2, "completion_tokens": 1})
+
+    _install_shield_test_env(monkeypatch)
+    task = load_task(TASK_DIR / "kill_target.json")
+
+    summary = evaluate_task_agent(TaskAgent(TowardThreatProvider(), max_repeat=3), task,
+        seeds=[2000, 2001], trace_directory=tmp_path, safety_shield=True)
+
+    assert summary["policy"] == "llm_safety_shield"
+    assert summary["total_shield_interventions"] == 2
+    assert summary["total_llm_decisions"] == 2
+    assert summary["shield_intervention_rate"] == 1.0
+    assert all(row["policy"] == "llm_safety_shield" for row in summary["rows"])
+
+
+def test_evaluate_task_agent_zero_decisions_has_zero_intervention_rate(monkeypatch):
+    class UnavailableProvider:
+        def call_tool(self, *_args, **_kwargs):
+            raise ProviderError("transport_error")
+
+    _install_shield_test_env(monkeypatch)
+    task = load_task(TASK_DIR / "kill_target.json")
+
+    summary = evaluate_task_agent(TaskAgent(UnavailableProvider()), task,
+        seeds=[2000], safety_shield=True)
+
+    assert summary["policy"] == "llm_safety_shield"
+    assert summary["invalid_episodes"] == 1
+    assert summary["total_llm_decisions"] == 0
+    assert summary["total_shield_interventions"] == 0
+    assert summary["shield_intervention_rate"] == 0.0
 
 
 def test_provider_failure_counts_the_attempt_in_agent_usage():
@@ -349,3 +725,164 @@ def test_provider_failure_counts_the_attempt_in_agent_usage():
         agent.decide(task, np.zeros(76), {}, decision_index=0)
     assert agent.usage["model_requests"] == 1
     assert agent.usage["model_latency_seconds"] >= 0
+
+
+def test_disabled_shield_preserves_history_contract(tmp_path, monkeypatch):
+    class Provider:
+        def call_tool(self, *_args, **_kwargs):
+            return ChatResult("step_game", {"move": 1, "shoot": 8, "repeat": 3}, {}, {})
+    actions = _install_shield_test_env(monkeypatch)
+    agent = TaskAgent(Provider())
+    row = evaluate_episode(agent, load_task(TASK_DIR / "kill_target.json"), seed=2000)
+    assert row["policy"] == "llm"
+    assert actions == [[1, 8]]
+    assert row["shield_interventions"] == 0
+    assert "raw_action" not in agent.history[-1]
+
+
+def test_step_failure_preserves_partial_shield_decision(tmp_path, monkeypatch):
+    class Provider:
+        def call_tool(self, *_args, **_kwargs):
+            return ChatResult("step_game", {"move": 1, "shoot": 8, "repeat": 3}, {}, {})
+    class BrokenStepEnv:
+        def __init__(self, **kwargs):
+            self.steps = 0
+        def reset(self, *, seed):
+            obs = np.zeros(76)
+            obs[12], obs[18], obs[19] = 78 / 256, 1, 8 / 64
+            obs[68:] = 1
+            return obs, dict(seconds=0, health=5, damage=0, kills=0,
+                             pickups_collected=0, outcome="running")
+        def step(self, action):
+            self.steps += 1
+            if self.steps == 2:
+                raise ConnectionError("engine disconnected")
+            obs, info = self.reset(seed=0)
+            info["seconds"] = 0.1
+            return obs, 0.0, False, False, info
+        def close(self):
+            pass
+    monkeypatch.setattr("gamepilot.llm_agent.evaluator.PilotEnv", BrokenStepEnv)
+    path = tmp_path / "partial.json"
+    row = evaluate_episode(TaskAgent(Provider()), load_task(TASK_DIR / "kill_target.json"),
+        seed=2000, safety_shield=True, trace_path=path)
+    trace = json.loads(path.read_text())
+    assert row["task_status"] == "invalid"
+    assert row["llm_decisions"] == 1
+    assert row["shield_interventions"] == 1
+    assert row["shield_intervention_rate"] == 1.0
+    assert trace["decisions"][0]["executed_repeat"] == 1
+    assert trace["decisions"][0]["batch_stop_reason"] == "execution_ConnectionError"
+    assert trace["actions"] == [[5, 8]]
+
+
+def test_enabled_without_interventions_keeps_identical_model_inputs(monkeypatch):
+    class RecordingProvider:
+        def __init__(self):
+            self.inputs = []
+        def call_tool(self, messages, **kwargs):
+            self.inputs.append(messages)
+            return ChatResult("step_game", dict(move=0, shoot=8, repeat=1), {}, {})
+    class TwoStepEnv:
+        def __init__(self, **kwargs):
+            self.steps = 0
+        def reset(self, *, seed):
+            return np.zeros(76), dict(seconds=0, health=5, damage=0, kills=0,
+                                     pickups_collected=0, outcome="running")
+        def step(self, action):
+            self.steps += 1
+            obs, info = self.reset(seed=0)
+            info.update(seconds=self.steps, kills=20 if self.steps == 2 else 0)
+            return obs, 0, False, False, info
+        def close(self):
+            pass
+    monkeypatch.setattr("gamepilot.llm_agent.evaluator.PilotEnv", TwoStepEnv)
+    task = load_task(TASK_DIR / "kill_target.json")
+    raw, shielded = RecordingProvider(), RecordingProvider()
+    evaluate_episode(TaskAgent(raw), task, seed=2000)
+    result = evaluate_episode(TaskAgent(shielded), task, seed=2000, safety_shield=True)
+    assert result["shield_interventions"] == 0
+    assert len(raw.inputs) == 2
+    assert shielded.inputs == raw.inputs
+
+
+def test_task_agent_history_compression_defaults_preserve_projection_and_usage():
+    agent = TaskAgent(object())
+    agent.history = [{"action": {"move": 1}, "before": {"private": True},
+                      "delta": {"damage": 1}, "task_status": "running",
+                      "task_reason": "continue"}]
+
+    assert agent._prompt_history() == [{"action": {"move": 1},
+        "delta": {"damage": 1}, "task_status": "running", "task_reason": "continue"}]
+    assert not any(key.startswith("history_tokens_") for key in agent.usage)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"history_token_budget": 0}, {"history_token_budget": -1},
+    {"history_token_budget": True}, {"history_token_budget": 1.5},
+    {"keep_recent": -1}, {"keep_recent": 17}, {"keep_recent": True},
+])
+def test_task_agent_rejects_invalid_history_compression_settings(kwargs):
+    with pytest.raises(ValueError):
+        TaskAgent(object(), **kwargs)
+
+
+def test_task_agent_opt_in_history_compression_reports_call_and_cumulative_usage():
+    class RecordingProvider:
+        def __init__(self):
+            self.payload = None
+
+        def call_tool(self, messages, *, max_repeat):
+            self.payload = json.loads(messages[-1]["content"])
+            return ChatResult("step_game", {"move": 0, "shoot": 8, "repeat": 1}, {},
+                              {"prompt_tokens": 2, "completion_tokens": 1})
+
+    provider = RecordingProvider()
+    agent = TaskAgent(provider, history_token_budget=10_000, keep_recent=1)
+    agent.history = [
+        {"action": {"move": index, "shoot": 8}, "delta": {"damage": 1 if index == 0 else 0,
+            "kills": index, "pickups_collected": 0}, "task_status": "running",
+         "task_reason": "continue"}
+        for index in range(4)]
+
+    _action, call_usage = agent.decide(load_task(TASK_DIR / "kill_target.json"),
+        np.zeros(76, dtype=np.float32), {"seconds": 0}, decision_index=4)
+
+    compressed = provider.payload["recent_history"]
+    assert len(compressed["kept_recent"]) == 1
+    assert compressed["summaries"][0]["episodes"] == 3
+    assert compressed["key_events"][0]["history_index"] == 0
+    assert call_usage["history_tokens_before"] > 0
+    assert call_usage["history_tokens_after"] >= 0
+    assert call_usage["history_tokens_saved"] == max(
+        0, call_usage["history_tokens_before"] - call_usage["history_tokens_after"])
+    assert agent.usage["history_tokens_before"] == call_usage["history_tokens_before"]
+    assert call_usage["history_over_budget"] is False
+    assert call_usage["history_items_dropped"] == 0
+
+
+def test_evaluate_episode_compression_metrics_reach_trace_and_are_absent_when_disabled(tmp_path, monkeypatch):
+    class Provider:
+        def call_tool(self, *_args, **_kwargs):
+            return ChatResult("step_game", {"move": 0, "shoot": 8, "repeat": 1}, {},
+                              {"prompt_tokens": 2, "completion_tokens": 1})
+
+    _install_shield_test_env(monkeypatch)
+    task = load_task(TASK_DIR / "kill_target.json")
+    compressed_path = tmp_path / "compressed.json"
+    compressed = evaluate_episode(TaskAgent(Provider(), history_token_budget=128), task,
+        seed=2000, trace_path=compressed_path)
+    compressed_trace = json.loads(compressed_path.read_text(encoding="utf-8"))
+    assert "history_tokens_before" in compressed
+    assert "history_tokens_after" in compressed
+    assert "history_tokens_saved" in compressed_trace["decisions"][0]
+    assert "history_over_budget" in compressed_trace["decisions"][0]
+    assert "history_items_dropped" in compressed
+    assert compressed_trace["decisions"][0]["history_tokens_before"] == compressed["history_tokens_before"]
+
+    disabled_path = tmp_path / "disabled.json"
+    disabled = evaluate_episode(TaskAgent(Provider()), task, seed=2000,
+                                trace_path=disabled_path)
+    disabled_trace = json.loads(disabled_path.read_text(encoding="utf-8"))
+    assert "history_tokens_before" not in disabled
+    assert "history_tokens_before" not in disabled_trace["decisions"][0]

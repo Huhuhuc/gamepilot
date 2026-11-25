@@ -71,3 +71,73 @@ def test_comparison_rejects_duplicate_seed_rows(tmp_path):
     _write(llm, "llm", [_row(2000, "success")])
     with pytest.raises(ValueError, match="duplicate seeds"):
         compare_task_runs(baseline, llm, task_id="kill_target")
+
+
+def _llm_pair(tmp_path):
+    paths = [tmp_path / "raw.json", tmp_path / "shield.json"]
+    for path, policy, interventions in zip(paths, ["llm", "llm_safety_shield"], [0, 2]):
+        rows = [_row(2000, "success"), _row(2001, "invalid", "agent_request_budget_exhausted")]
+        for row in rows:
+            row.update(llm_decisions=4, shield_interventions=interventions,
+                       model_requests=4, prompt_tokens=100, completion_tokens=20,
+                       model_latency_seconds=2.5)
+        _write(path, policy, rows, provider="ollama", model="qwen3:4b")
+        data = json.loads(path.read_text())
+        data.update(code_sha256="same-code", max_repeat=30, history_window=4,
+                    request_budget_per_episode=8, token_budget_per_episode=30000,
+                    request_timeout_seconds=90, max_completion_tokens_per_request=768)
+        path.write_text(json.dumps(data))
+    return paths
+
+
+def test_compare_task_runs_accepts_shield_policy_pair(tmp_path):
+    raw, shield = _llm_pair(tmp_path)
+    result = compare_task_runs(raw, shield, task_id="kill_target",
+                              baseline_policy="llm", llm_policy="llm_safety_shield")
+    assert result["llm_policy"] == "llm_safety_shield"
+    assert result["paired"]["valid_pairs"] == 1
+    assert result["llm"]["invalid_or_incomplete"] == 1
+    assert result["llm"]["total_shield_interventions"] == 4
+    assert result["llm"]["shield_intervention_rate"] == 0.5
+    assert result["llm"]["total_prompt_tokens"] == 200
+    assert result["baseline"]["total_model_latency_seconds"] == 5.0
+    out = tmp_path / "report"
+    write_comparison(result, out)
+    report = (out / "report.html").read_text(encoding="utf-8")
+    assert "llm_safety_shield" in report
+    assert "Token" in report
+    assert "shield_interventions" in (out / "episodes.csv").read_text(encoding="utf-8-sig")
+
+
+def test_compare_task_runs_accepts_survival_guard_pair(tmp_path):
+    raw, guard = _llm_pair(tmp_path)
+    data = json.loads(guard.read_text())
+    data["tasks"][0]["policy"] = "llm_survival_guard"
+    for row in data["tasks"][0]["rows"]:
+        row.update(shield_interventions=0, survival_guard_interventions=2,
+                   movement_interventions=2)
+    guard.write_text(json.dumps(data))
+
+    result = compare_task_runs(raw, guard, task_id="kill_target",
+        baseline_policy="llm", llm_policy="llm_survival_guard")
+
+    assert result["llm_policy"] == "llm_survival_guard"
+    assert result["llm"]["total_survival_guard_interventions"] == 4
+    assert result["llm"]["total_movement_interventions"] == 4
+    assert result["llm"]["movement_intervention_rate"] == 0.5
+    output = tmp_path / "guard-comparison"
+    write_comparison(result, output)
+    assert "llm_survival_guard" in (output / "report.html").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("key", ["provider", "model", "code_sha256", "max_repeat", "history_window",
+    "request_budget_per_episode", "token_budget_per_episode", "request_timeout_seconds",
+    "max_completion_tokens_per_request"])
+def test_shield_comparison_rejects_different_experiment_settings(tmp_path, key):
+    raw, shield = _llm_pair(tmp_path)
+    data = json.loads(shield.read_text())
+    data[key] = "different"
+    shield.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match=key):
+        compare_task_runs(raw, shield, task_id="kill_target",
+                          baseline_policy="llm", llm_policy="llm_safety_shield")

@@ -46,13 +46,21 @@ def wilson_interval(successes: int, total: int, z: float = 1.959963984540054):
 
 
 def compare_task_runs(baseline_path: str | Path, llm_path: str | Path, *,
-                      task_id: str, baseline_policy: str = "rule") -> dict:
+                      task_id: str, baseline_policy: str = "rule", llm_policy: str = "llm") -> dict:
     baseline_data = _load(baseline_path)
     llm_data = _load(llm_path)
     baseline = _select(baseline_data, task_id, baseline_policy)
-    llm = _select(llm_data, task_id, "llm")
+    llm = _select(llm_data, task_id, llm_policy)
     if baseline["task_sha256"] != llm["task_sha256"]:
         raise ValueError("task definition hashes differ")
+    if baseline_policy in {"llm", "llm_safety_shield", "llm_survival_guard"}:
+        for key in ("provider", "model", "code_sha256", "max_repeat", "history_window",
+                    "request_budget_per_episode", "token_budget_per_episode",
+                    "request_timeout_seconds", "max_completion_tokens_per_request"):
+            if key not in baseline_data or key not in llm_data:
+                raise ValueError(f"LLM comparison missing setting: {key}")
+            if baseline_data[key] != llm_data[key]:
+                raise ValueError(f"LLM comparison settings differ: {key}")
     baseline_rows = {row["seed"]: row for row in baseline["rows"]}
     llm_rows = {row["seed"]: row for row in llm["rows"]}
     if set(baseline_rows) != set(llm_rows):
@@ -77,6 +85,11 @@ def compare_task_runs(baseline_path: str | Path, llm_path: str | Path, *,
                       "llm_damage": l_row.get("damage"),
                       "baseline_kills": b_row.get("kills"),
                       "llm_kills": l_row.get("kills")})
+        for prefix, row in (("baseline", b_row), ("llm", l_row)):
+            for key in ("shield_interventions", "survival_guard_interventions",
+                        "movement_interventions", "llm_decisions", "model_requests",
+                        "prompt_tokens", "completion_tokens", "model_latency_seconds"):
+                pairs[-1][f"{prefix}_{key}"] = row.get(key)
 
     b_valid = [row for row in baseline_rows.values() if row.get("task_status") in {"success", "failure"}]
     l_valid = [row for row in llm_rows.values() if row.get("task_status") in {"success", "failure"}]
@@ -91,21 +104,50 @@ def compare_task_runs(baseline_path: str | Path, llm_path: str | Path, *,
     paired_delta = (sum(pair["llm_status"] == "success" for pair in paired) / len(paired)
                     - sum(pair["baseline_status"] == "success" for pair in paired) / len(paired)) if paired else None
     return {"task_id": task_id, "task_sha256": baseline["task_sha256"],
-            "baseline_policy": baseline_policy, "llm_provider": llm_data.get("provider"),
+            "baseline_policy": baseline_policy, "llm_policy": llm_policy,
+            "llm_provider": llm_data.get("provider"),
             "llm_model": llm_data.get("model"), "seed_count": len(pairs),
             "baseline": {"episodes": len(baseline_rows), "valid_episodes": len(b_valid),
                 "invalid_or_incomplete": len(baseline_rows) - len(b_valid),
                 "successes": b_successes, "success_rate": b_rate,
-                "wilson_95": wilson_interval(b_successes, len(b_valid))},
+                "wilson_95": wilson_interval(b_successes, len(b_valid)),
+                **_cost_summary(list(baseline_rows.values()))},
             "llm": {"episodes": len(llm_rows), "valid_episodes": len(l_valid),
                 "invalid_or_incomplete": len(llm_rows) - len(l_valid),
                 "successes": l_successes, "success_rate": l_rate,
-                "wilson_95": wilson_interval(l_successes, len(l_valid))},
+                "wilson_95": wilson_interval(l_successes, len(l_valid)),
+                **_cost_summary(list(llm_rows.values()))},
             "paired": {"valid_pairs": len(paired), "llm_only_successes": llm_only,
                 "baseline_only_successes": baseline_only,
                 "ties": len(paired) - llm_only - baseline_only,
                 "success_rate_delta": paired_delta},
             "episodes": pairs}
+
+
+def _cost_summary(rows: list[dict]) -> dict:
+    """Keep absent usage as unknown, and include invalid-episode costs."""
+    totals = {}
+    for key in ("shield_interventions", "survival_guard_interventions", "llm_decisions", "model_requests", "prompt_tokens",
+                "completion_tokens", "model_latency_seconds"):
+        values = [row.get(key) for row in rows]
+        totals[f"total_{key}"] = (sum(values) if all(isinstance(v, (int, float)) for v in values)
+                                   else None)
+    movement_values = [row.get("movement_interventions") if "movement_interventions" in row
+                       else (row.get("shield_interventions", 0)
+                             + row.get("survival_guard_interventions", 0)
+                             if "shield_interventions" in row else None)
+                       for row in rows]
+    totals["total_movement_interventions"] = (
+        sum(movement_values) if all(isinstance(value, (int, float)) for value in movement_values)
+        else None)
+    decisions = totals["total_llm_decisions"]
+    shield_count = totals["total_shield_interventions"]
+    movement_count = totals["total_movement_interventions"]
+    totals["shield_intervention_rate"] = (None if shield_count is None or decisions is None else
+                                         shield_count / decisions if decisions else 0.0)
+    totals["movement_intervention_rate"] = (None if movement_count is None or decisions is None else
+                                           movement_count / decisions if decisions else 0.0)
+    return totals
 
 
 def write_comparison(result: dict, output: str | Path) -> None:
@@ -131,8 +173,19 @@ def write_comparison(result: dict, output: str | Path) -> None:
         '<table><tr><th>策略</th><th>有效局</th><th>成功</th><th>成功率</th><th>Wilson 95% 区间</th><th>无效/截断</th></tr>'
         f'<tr><td>{html.escape(result["baseline_policy"])}</td><td>{b["valid_episodes"]}/{b["episodes"]}</td>'
         f'<td>{b["successes"]}</td><td>{rate_text(b["success_rate"])}</td><td>{ci_text(b["wilson_95"])}</td><td>{b["invalid_or_incomplete"]}</td></tr>'
-        f'<tr><td>LLM</td><td>{l["valid_episodes"]}/{l["episodes"]}</td><td>{l["successes"]}</td>'
+        f'<tr><td>{html.escape(result.get("llm_policy", "llm"))}</td><td>{l["valid_episodes"]}/{l["episodes"]}</td><td>{l["successes"]}</td>'
         f'<td>{rate_text(l["success_rate"])}</td><td>{ci_text(l["wilson_95"])}</td><td>{l["invalid_or_incomplete"]}</td></tr></table>'
         f'<p>仅双方均有效的配对局：{p["valid_pairs"]}；LLM 单独成功 {p["llm_only_successes"]} 局，基线单独成功 {p["baseline_only_successes"]} 局；配对成功率差 {rate_text(p["success_rate_delta"])}。</p>'
-        '<p>置信区间为各策略成功率的 Wilson 区间；配对差值为描述性统计，不代表显著性检验。逐局数据见 episodes.csv。</p></html>')
+        '<p>置信区间为各策略成功率的 Wilson 区间；配对差值为描述性统计，不代表显著性检验。逐局数据见 episodes.csv。</p>')
+    report += '<table><tr><th>策略</th><th>移动干预/决策</th><th>生存 guard 干预</th><th>请求数</th><th>Prompt Token</th><th>Completion Token</th><th>模型耗时（秒）</th></tr>'
+    def show(value):
+        return '-' if value is None else html.escape(str(round(value, 3) if isinstance(value, float) else value))
+    for label, metrics in ((result["baseline_policy"], b), (result.get("llm_policy", "llm"), l)):
+        report += (f'<tr><td>{html.escape(label)}</td>'
+                   f'<td>{show(metrics.get("total_movement_interventions"))}/{show(metrics.get("total_llm_decisions"))}</td>'
+                   f'<td>{show(metrics.get("total_survival_guard_interventions"))}</td>'
+                   + ''.join(f'<td>{show(metrics.get(key))}</td>' for key in (
+                       "total_model_requests", "total_prompt_tokens", "total_completion_tokens",
+                       "total_model_latency_seconds")) + '</tr>')
+    report += '</table><p>成本包含无效局；缺失计数显示为 -。屏蔽策略为规则辅助，不能归因为基础模型能力提升。</p></html>'
     (output / "report.html").write_text(report, encoding="utf-8")

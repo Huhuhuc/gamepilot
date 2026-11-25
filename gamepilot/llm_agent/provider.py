@@ -1,4 +1,4 @@
-"""Ollama and OpenAI-compatible chat-completions transport."""
+"""Ollama and Chat Completions provider transport."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -39,16 +39,25 @@ class ProviderSettings:
     @classmethod
     def from_env(cls) -> "ProviderSettings":
         provider = os.getenv("GAMEPILOT_LLM_PROVIDER", "ollama").strip().lower()
-        if provider not in {"ollama", "openai_compatible"}:
-            raise ValueError("GAMEPILOT_LLM_PROVIDER must be ollama or openai_compatible")
+        providers = {"ollama", "deepseek", "openai", "openai_compatible"}
+        if provider not in providers:
+            raise ValueError("Unsupported GAMEPILOT_LLM_PROVIDER")
         model = os.getenv("GAMEPILOT_LLM_MODEL", "").strip()
         if not model:
             raise ValueError("Set GAMEPILOT_LLM_MODEL to the installed or hosted model name")
-        default_url = "http://127.0.0.1:11434" if provider == "ollama" else ""
+        default_urls = {
+            "ollama": "http://127.0.0.1:11434",
+            "deepseek": "https://api.deepseek.com/chat/completions",
+            "openai": "https://api.openai.com/v1/chat/completions",
+            "openai_compatible": "",
+        }
+        default_url = default_urls[provider]
         base_url = os.getenv("GAMEPILOT_LLM_BASE_URL", default_url).strip().rstrip("/")
         if not base_url:
             raise ValueError("Set GAMEPILOT_LLM_BASE_URL for openai_compatible")
-        api_key = os.getenv("GAMEPILOT_LLM_API_KEY") or None
+        api_key = os.getenv("GAMEPILOT_LLM_API_KEY", "").strip() or None
+        if provider in {"deepseek", "openai"} and api_key is None:
+            raise ValueError("Set GAMEPILOT_LLM_API_KEY for the selected cloud provider")
         try:
             timeout_seconds = float(os.getenv("GAMEPILOT_LLM_TIMEOUT_SECONDS", "90"))
         except ValueError:
@@ -89,11 +98,7 @@ class ChatProvider:
                 "name": "step_game",
                 "description": "Apply one bounded batch of movement and firing in the current game state.",
                 "parameters": self._action_schema(max_repeat)}}
-            url = self.settings.base_url
-            if url.endswith("/v1"):
-                url += "/chat/completions"
-            elif not url.endswith("/chat/completions"):
-                url += "/v1/chat/completions"
+            url = self._chat_completions_url()
             tool_choice = {"type": "function", "function": {"name": "step_game"}}
             payload = {"model": self.settings.model, "messages": messages, "tools": [tool],
                        "tool_choice": tool_choice,
@@ -114,6 +119,16 @@ class ChatProvider:
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise ProviderError("invalid_response_json") from None
         return self._parse(envelope)
+
+    def _chat_completions_url(self) -> str:
+        url = self.settings.base_url.rstrip("/")
+        if url.endswith("/chat/completions"):
+            return url
+        if url.endswith("/v1"):
+            return url + "/chat/completions"
+        if self.settings.provider == "deepseek":
+            return url + "/chat/completions"
+        return url + "/v1/chat/completions"
 
     def _parse(self, envelope: object) -> ChatResult:
         if not isinstance(envelope, dict):
