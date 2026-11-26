@@ -1,7 +1,7 @@
 # GamePilot Evaluation Benchmark and Failure Analysis
 
 Date: 2026-11-26
-Status: Approved for design drafting; written-spec review pending.
+Status: Implemented and verified 2026-11-26. Full suite: 137 passed; fixed Qwen diagnostic outputs are recorded in `docs/evaluation-protocol.md` and retained locally under `runs/`.
 
 ## Goal
 

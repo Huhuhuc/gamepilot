@@ -140,7 +140,7 @@ class ChatProvider:
             content = message.get("content", "")
             if not isinstance(content, str):
                 raise ProviderError("invalid_message_content")
-            usage = self._usage(envelope.get("prompt_eval_count", 0), envelope.get("eval_count", 0))
+            usage = self._usage(envelope.get("prompt_eval_count"), envelope.get("eval_count"))
             normalized = {"role": "assistant", "content": content}
             try:
                 arguments = json.loads(content)
@@ -157,7 +157,7 @@ class ChatProvider:
                 raise ProviderError("missing_message")
             normalized = message
             usage_data = envelope.get("usage") or {}
-            usage = self._usage(usage_data.get("prompt_tokens", 0), usage_data.get("completion_tokens", 0))
+            usage = self._usage(usage_data.get("prompt_tokens"), usage_data.get("completion_tokens"))
         calls = normalized.get("tool_calls") or []
         if not isinstance(calls, list):
             raise ProviderError("invalid_tool_calls")
@@ -176,13 +176,20 @@ class ChatProvider:
 
     @staticmethod
     def _usage(prompt, completion):
-        try:
-            values = {"prompt_tokens": int(prompt or 0), "completion_tokens": int(completion or 0)}
-        except (TypeError, ValueError, OverflowError):
-            raise ProviderError("invalid_usage") from None
-        if any(value < 0 for value in values.values()):
-            raise ProviderError("invalid_usage")
-        return values
+        def count(value):
+            if value is None:
+                return None
+            if isinstance(value, bool):
+                raise ProviderError("invalid_usage")
+            try:
+                result = int(value)
+            except (TypeError, ValueError, OverflowError):
+                raise ProviderError("invalid_usage") from None
+            if result < 0:
+                raise ProviderError("invalid_usage")
+            return result
+
+        return {"prompt_tokens": count(prompt), "completion_tokens": count(completion)}
 
     @staticmethod
     def _action_schema(max_repeat: int) -> dict:

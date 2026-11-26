@@ -338,6 +338,49 @@ def test_provider_safe_url_drops_userinfo_and_query_secrets():
     assert "private" not in settings.safe_base_url
 
 
+def test_provider_usage_keeps_unreported_token_counts_unknown():
+    assert ChatProvider._usage(None, None) == {
+        "prompt_tokens": None, "completion_tokens": None}
+    assert ChatProvider._usage(12, None) == {
+        "prompt_tokens": 12, "completion_tokens": None}
+
+
+def test_token_budget_fails_closed_when_provider_does_not_report_usage():
+    class MissingUsageProvider:
+        calls = 0
+
+        def call_tool(self, *_args, **_kwargs):
+            self.calls += 1
+            return ChatResult("step_game", {"move": 1, "shoot": 2, "repeat": 1},
+                {"role": "assistant", "content": ""},
+                {"prompt_tokens": 4, "completion_tokens": None})
+
+    task = load_task(TASK_DIR / "kill_target.json")
+    provider = MissingUsageProvider()
+    agent = TaskAgent(provider, max_tokens_per_episode=100)
+    with pytest.raises(AgentDecisionError, match="token_usage_unavailable"):
+        agent.decide(task, np.zeros(76, dtype=np.float32), {}, decision_index=0)
+    assert provider.calls == 1
+    assert agent.usage["prompt_tokens"] == 4
+    assert agent.usage["completion_tokens"] is None
+
+
+def test_agent_without_token_budget_preserves_unknown_usage():
+    class MissingUsageProvider:
+        def call_tool(self, *_args, **_kwargs):
+            return ChatResult("step_game", {"move": 1, "shoot": 2, "repeat": 1},
+                {"role": "assistant", "content": ""},
+                {"prompt_tokens": None, "completion_tokens": None})
+
+    task = load_task(TASK_DIR / "kill_target.json")
+    agent = TaskAgent(MissingUsageProvider())
+    action, usage = agent.decide(task, np.zeros(76, dtype=np.float32), {}, decision_index=0)
+    assert action.move == 1
+    assert usage["prompt_tokens"] is None
+    assert usage["completion_tokens"] is None
+    assert agent.usage["prompt_tokens"] is None
+
+
 def test_observation_summary_decodes_game_enemy_and_pickup_types():
     obs = np.zeros(76, dtype=np.float32)
     obs[12], obs[13] = 0.5, -0.5
@@ -528,6 +571,10 @@ def test_damage_interrupts_batch_and_agent_replans_from_updated_state(tmp_path, 
     assert trace["decisions"][0]["executed_repeat"] == 2
     assert trace["decisions"][0]["batch_stop_reason"] == "damage_taken"
     assert trace["decisions"][1]["batch_stop_reason"] == "objectives_met"
+    assert trace["decisions"][0]["observed_objectives"] == {"kills": 0}
+    assert trace["decisions"][0]["result_objectives"] == {"kills": 0}
+    assert trace["decisions"][0]["damage_delta"] == 1
+    assert trace["decisions"][1]["damage_since_previous_decision"] is True
     assert provider.payloads[1]["recent_history"][-1]["delta"]["damage"] == 1
     assert provider.payloads[1]["state"]["nearest_enemies"][0]["escape_direction"] == 5
 
@@ -693,6 +740,9 @@ def test_evaluate_task_agent_aggregates_shield_interventions(tmp_path, monkeypat
     assert summary["total_shield_interventions"] == 2
     assert summary["total_llm_decisions"] == 2
     assert summary["shield_intervention_rate"] == 1.0
+    assert summary["budget_qualified_success_rate"] == 1.0
+    assert summary["mean_reported_tokens_per_success"] == 3.0
+    assert summary["mean_raw_stationary_ratio_per_episode"] is not None
     assert all(row["policy"] == "llm_safety_shield" for row in summary["rows"])
 
 
@@ -774,6 +824,8 @@ def test_step_failure_preserves_partial_shield_decision(tmp_path, monkeypatch):
     assert trace["decisions"][0]["executed_repeat"] == 1
     assert trace["decisions"][0]["batch_stop_reason"] == "execution_ConnectionError"
     assert trace["actions"] == [[5, 8]]
+    assert row["prompt_tokens"] is None
+    assert row["completion_tokens"] is None
 
 
 def test_enabled_without_interventions_keeps_identical_model_inputs(monkeypatch):

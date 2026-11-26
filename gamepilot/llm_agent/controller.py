@@ -182,11 +182,17 @@ class TaskAgent:
                     {"role": "user", "content": json.dumps(request_data, ensure_ascii=False)}]
         total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "latency_seconds": 0.0}
         for attempt in range(self.repair_attempts + 1):
-            token_total = self.usage["prompt_tokens"] + self.usage["completion_tokens"]
+            current_prompt = self.usage["prompt_tokens"]
+            current_completion = self.usage["completion_tokens"]
+            token_total = (current_prompt + current_completion
+                           if type(current_prompt) is int and type(current_completion) is int else None)
             if self.usage["model_requests"] >= self.max_requests_per_episode:
                 raise AgentDecisionError("request_budget_exhausted")
-            if self.max_tokens_per_episode is not None and token_total >= self.max_tokens_per_episode:
-                raise AgentDecisionError("token_budget_exhausted")
+            if self.max_tokens_per_episode is not None:
+                if token_total is None:
+                    raise AgentDecisionError("token_usage_unavailable")
+                if token_total >= self.max_tokens_per_episode:
+                    raise AgentDecisionError("token_budget_exhausted")
             started = time.monotonic()
             self.usage["model_requests"] += 1
             if attempt:
@@ -197,11 +203,24 @@ class TaskAgent:
                 latency = time.monotonic() - started
                 self.usage["model_latency_seconds"] += latency
                 total_usage["latency_seconds"] += latency
-            total_usage["prompt_tokens"] += response.usage.get("prompt_tokens", 0)
-            total_usage["completion_tokens"] += response.usage.get("completion_tokens", 0)
-            self.usage["prompt_tokens"] += response.usage.get("prompt_tokens", 0)
-            self.usage["completion_tokens"] += response.usage.get("completion_tokens", 0)
-            token_total = self.usage["prompt_tokens"] + self.usage["completion_tokens"]
+            response_prompt = response.usage.get("prompt_tokens")
+            response_completion = response.usage.get("completion_tokens")
+            for key, value in (("prompt_tokens", response_prompt),
+                               ("completion_tokens", response_completion)):
+                if type(value) is not int:
+                    self.usage[key] = None
+                    total_usage[key] = None
+                else:
+                    if self.usage[key] is not None:
+                        self.usage[key] += value
+                    if total_usage[key] is not None:
+                        total_usage[key] += value
+            if self.max_tokens_per_episode is not None and (
+                    type(response_prompt) is not int or type(response_completion) is not int):
+                raise AgentDecisionError("token_usage_unavailable")
+            token_total = (self.usage["prompt_tokens"] + self.usage["completion_tokens"]
+                           if type(self.usage["prompt_tokens"]) is int
+                           and type(self.usage["completion_tokens"]) is int else None)
             if self.max_tokens_per_episode is not None and token_total > self.max_tokens_per_episode:
                 raise AgentDecisionError("token_budget_exhausted")
             action, error = self._validate(response.tool_name, response.arguments)

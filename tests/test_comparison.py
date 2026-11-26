@@ -109,6 +109,26 @@ def test_compare_task_runs_accepts_shield_policy_pair(tmp_path):
     assert "shield_interventions" in (out / "episodes.csv").read_text(encoding="utf-8-sig")
 
 
+def test_llm_pair_rejects_endpoint_mismatch_and_mislabeled_policy(tmp_path):
+    raw, shield = _llm_pair(tmp_path)
+    data = json.loads(raw.read_text())
+    data["base_url"] = "http://127.0.0.1:11434"
+    raw.write_text(json.dumps(data))
+    data = json.loads(shield.read_text())
+    data["base_url"] = "http://localhost:11434"
+    shield.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="base_url"):
+        compare_task_runs(raw, shield, task_id="kill_target",
+            baseline_policy="llm", llm_policy="llm_safety_shield")
+
+    data["base_url"] = "http://127.0.0.1:11434"
+    data["policy"] = "llm"
+    shield.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="declared policy"):
+        compare_task_runs(raw, shield, task_id="kill_target",
+            baseline_policy="llm", llm_policy="llm_safety_shield")
+
+
 def test_compare_task_runs_accepts_survival_guard_pair(tmp_path):
     raw, guard = _llm_pair(tmp_path)
     data = json.loads(guard.read_text())
@@ -128,6 +148,35 @@ def test_compare_task_runs_accepts_survival_guard_pair(tmp_path):
     output = tmp_path / "guard-comparison"
     write_comparison(result, output)
     assert "llm_survival_guard" in (output / "report.html").read_text(encoding="utf-8")
+
+
+def test_comparison_requires_matching_manifests_and_reports_zero_success_cost_as_unknown(tmp_path):
+    raw, guard = _llm_pair(tmp_path)
+    for path in (raw, guard):
+        data = json.loads(path.read_text())
+        data["evaluation_manifest_sha256"] = "manifest-a"
+        for row in data["tasks"][0]["rows"]:
+            row.update(task_status="invalid", task_reason="agent_token_budget_exhausted",
+                       raw_stationary_ratio=0.5, executed_stationary_ratio=0.25,
+                       no_target_fire_ratio=None, post_damage_movement_ratio=None,
+                       objective_progress_ratio=0.0, no_progress_windows_10=2)
+        path.write_text(json.dumps(data))
+
+    result = compare_task_runs(raw, guard, task_id="kill_target",
+        baseline_policy="llm", llm_policy="llm_safety_shield")
+    assert result["paired"]["valid_pairs"] == 0
+    assert result["paired"]["success_rate_delta"] is None
+    assert result["llm"]["budget_qualified_success_rate"] == 0
+    assert result["llm"]["mean_reported_tokens_per_success"] is None
+    assert result["llm"]["mean_raw_stationary_ratio_per_episode"] == 0.5
+    assert result["llm"]["total_no_progress_windows_10"] == 4
+
+    data = json.loads(guard.read_text())
+    data["evaluation_manifest_sha256"] = "manifest-b"
+    guard.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="manifest hashes differ"):
+        compare_task_runs(raw, guard, task_id="kill_target",
+            baseline_policy="llm", llm_policy="llm_safety_shield")
 
 
 @pytest.mark.parametrize("key", ["provider", "model", "code_sha256", "max_repeat", "history_window",

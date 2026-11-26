@@ -81,6 +81,15 @@ flowchart LR
 
 `evaluate-llm` 是独立于 PPO 的工具调用 Agent。模型每轮只能请求 `step_game(move, shoot, repeat)`；参数由本地严格校验，runner 在每个游戏步后检查任务完成/死亡，模型不能重置环境、改种子或自行报告成功。`repeat` 是降低模型往返次数的批量动作，runner 仍逐步执行并在每步检查终止条件。结构化状态除相对坐标外，也提供敌人 `aim_direction` 和道具 `move_direction`，将实体方位映射到 9 向离散动作。首版读取与 PPO 相同的 76 维结构化状态，不读图像、不训练模型。每局默认向模型提供最近 4 次的动作、关键数值变化和任务结果摘要，可用 `--history-window 0..16` 调整；完整前后状态保留在本地 trace 中，不重复发送给模型。不保存或回传模型思维过程，跨局会清空记忆。
 
+冻结评测集 `benchmarks/gamepilot-eval-v1.json` 固定四种任务、任务内容哈希和每任务五个种子。用 `--benchmark-manifest` 启动时，不能再覆盖任务或种子参数；原始 LLM 与护栏策略使用同一 manifest 和显式预算：
+
+```powershell
+.\.venv\Scripts\python.exe -m gamepilot.experiment evaluate-llm --benchmark-manifest benchmarks/gamepilot-eval-v1.json --max-repeat 30 --max-requests-per-episode 30 --max-tokens-per-episode 30000 --history-window 4 --output runs/qwen-raw-v1
+.\.venv\Scripts\python.exe -m gamepilot.experiment evaluate-llm --benchmark-manifest benchmarks/gamepilot-eval-v1.json --survival-guard --max-repeat 30 --max-requests-per-episode 30 --max-tokens-per-episode 30000 --history-window 4 --output runs/qwen-guard-v1
+```
+
+`report.html` 分开显示预算内完成率（成功数/请求局数）与有效游戏局成功率（成功数/有效局数）；Provider/预算错误、截断和环境错误不会计为游戏失败。逐局结果同时保留模型请求、报告 Token、延迟、耗时，以及静止请求、无目标开火、受伤后移动和目标进展等可观察行为标记。标记用于定位样本，不代表因果诊断。用量字段缺失时显示未知；若启用了 Token 硬预算但 Provider 未报告用量，该局会以 `agent_token_usage_unavailable` 停止并记为无效。多数 API 只在生成完成后报告 Token，所以单次生成本身可能使累计值越过上限；runner 会拒绝执行超预算响应，但无法撤销已产生的生成成本。
+
 支持两类动作接口：本地 Ollama 使用 `/api/chat` 的 JSON Schema 约束动作输出，runner 解析、严格校验后执行；DeepSeek、OpenAI 和自定义 OpenAI-compatible 服务使用原生 function calling。Ollama 的结构化输出不等同于模型自主调用工具。PowerShell 示例：
 
 ```powershell

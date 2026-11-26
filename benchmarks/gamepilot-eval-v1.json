@@ -1,0 +1,27 @@
+{
+  "benchmark_id": "gamepilot-eval-v1",
+  "schema_version": 1,
+  "purpose": "Frozen diagnostic suite for game-task completion, observable LLM behavior, and execution cost.",
+  "tasks": [
+    {
+      "task_id": "survive_60",
+      "task_sha256": "1e1e45acd4ed13fab9e99b1a47b110e3388ff3bfb62030b93e5eb7bd568aa8a1",
+      "seeds": [2000, 2001, 2002, 2003, 2004]
+    },
+    {
+      "task_id": "kill_target",
+      "task_sha256": "93be60ebaf2aeeb97c7c11508aa682eafe69c7c51f19a150ca39e7a9719e60ca",
+      "seeds": [2000, 2001, 2002, 2003, 2004]
+    },
+    {
+      "task_id": "survive_damage_limit",
+      "task_sha256": "9d15bd3e9e0c56596916a2280085e3b0c9b374ffe9134d05bd255647080af696",
+      "seeds": [2000, 2001, 2002, 2003, 2004]
+    },
+    {
+      "task_id": "collect_and_survive",
+      "task_sha256": "3abce5d8261aa947565764b3855e792e54e631db15626d72cd950adf2e3387dc",
+      "seeds": [2000, 2001, 2002, 2003, 2004]
+    }
+  ]
+}

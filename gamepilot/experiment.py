@@ -11,6 +11,7 @@ import time
 import numpy as np
 
 from .env import PilotEnv, ROOT
+from .benchmark import load_benchmark
 from .policies import rule_action
 from .tasks import TASK_DIR, TaskSpec, grade_task, load_tasks
 from .llm_agent.controller import TaskAgent
@@ -342,6 +343,7 @@ def main():
     tasks.add_argument("--output", required=True)
     llm = commands.add_parser("evaluate-llm")
     llm.add_argument("--task-dir", default=str(TASK_DIR))
+    llm.add_argument("--benchmark-manifest", help="run the frozen task/seed set from a benchmark JSON")
     llm.add_argument("--task-id")
     llm.add_argument("--episodes", type=int)
     llm.add_argument("--start-seed", type=int)
@@ -382,12 +384,25 @@ def main():
         if args.max_tokens_per_episode is not None and args.max_tokens_per_episode < 1:
             parser.error("max-tokens-per-episode must be positive")
         if not 0 <= args.history_window <= 16: parser.error("history-window must be 0..16")
-        tasks_to_run = load_tasks(args.task_dir)
-        tasks_to_run = [task for task in tasks_to_run if args.task_id is None or task.task_id == args.task_id]
+        all_tasks = load_tasks(args.task_dir)
+        benchmark = None
+        benchmark_seeds = {}
+        if args.benchmark_manifest:
+            if args.task_id is not None or args.episodes is not None or args.start_seed is not None:
+                raise ValueError("benchmark manifest cannot be combined with task-id, episodes, or start-seed")
+            benchmark = load_benchmark(args.benchmark_manifest, all_tasks)
+            benchmark_seeds = {item.task_id: item.seeds for item in benchmark.tasks}
+            tasks_by_id = {task.task_id: task for task in all_tasks}
+            tasks_to_run = [tasks_by_id[item.task_id] for item in benchmark.tasks]
+        else:
+            tasks_to_run = [task for task in all_tasks if args.task_id is None or task.task_id == args.task_id]
         if not tasks_to_run: raise ValueError(f"unknown task_id: {args.task_id}")
         settings = ProviderSettings.from_env()
         output = Path(args.output)
         output.mkdir(parents=True, exist_ok=False)
+        if benchmark is not None:
+            (output / "benchmark-manifest.json").write_text(
+                json.dumps(json.loads(benchmark.canonical_json), ensure_ascii=False, indent=2), encoding="utf-8")
         agent = TaskAgent(ChatProvider(settings), max_repeat=args.max_repeat,
             max_requests_per_episode=args.max_requests_per_episode,
             max_tokens_per_episode=args.max_tokens_per_episode,
@@ -405,12 +420,18 @@ def main():
             "max_repeat": args.max_repeat, "history_window": args.history_window,
             "request_timeout_seconds": settings.timeout_seconds,
             "max_completion_tokens_per_request": settings.max_completion_tokens,
+            "benchmark_id": benchmark.benchmark_id if benchmark else None,
+            "evaluation_manifest_sha256": benchmark.sha256 if benchmark else None,
             "tasks": []}
         for task in tasks_to_run:
-            start = args.start_seed if args.start_seed is not None else task.start_seed
-            count = args.episodes if args.episodes is not None else task.episodes
-            if start + count - 1 > 2**31 - 1: raise ValueError("evaluation seed range exceeds 32-bit integer limit")
-            record = evaluate_task_agent(agent, task, seeds=range(start, start + count),
+            if benchmark is not None:
+                seeds = benchmark_seeds[task.task_id]
+            else:
+                start = args.start_seed if args.start_seed is not None else task.start_seed
+                count = args.episodes if args.episodes is not None else task.episodes
+                if start + count - 1 > 2**31 - 1: raise ValueError("evaluation seed range exceeds 32-bit integer limit")
+                seeds = range(start, start + count)
+            record = evaluate_task_agent(agent, task, seeds=seeds,
                 visible=args.visible, trace_directory=output / "traces",
                 safety_shield=args.safety_shield, survival_guard=args.survival_guard)
             result["tasks"].append(record)
@@ -423,7 +444,10 @@ def main():
                 "repair_attempts", "model_latency_seconds", "wall_seconds", "policy",
                 "llm_decisions", "shield_interventions", "shield_intervention_rate",
                 "survival_guard_interventions", "survival_guard_intervention_rate",
-                "movement_interventions", "movement_intervention_rate"]
+                "movement_interventions", "movement_intervention_rate", "raw_stationary_ratio",
+                "executed_stationary_ratio", "no_target_fire_ratio", "post_damage_movement_ratio",
+                "objective_progress_ratio", "objective_progress_observed_decisions",
+                "no_progress_windows_10", "behavior_observed_decisions"]
             writer = csv.DictWriter(file, fieldnames=columns, extrasaction="ignore")
             writer.writeheader()
             for record in result["tasks"]:
@@ -431,13 +455,35 @@ def main():
         rows = []
         for record in result["tasks"]:
             success_rate = "-" if record["success_rate"] is None else f'{record["success_rate"]:.1%}'
+            budget_rate = f'{record["budget_qualified_success_rate"]:.1%}'
             invalid_reasons = "; ".join(f'{reason}: {count}'
                                          for reason, count in record["invalid_reasons"].items()) or "-"
+            token_count = ("-" if record["total_reported_tokens"] is None
+                           else str(record["total_reported_tokens"]))
+            stationary = record["mean_raw_stationary_ratio_per_episode"]
+            stationary = "-" if stationary is None else f"{stationary:.1%}"
+            no_target_fire = record["mean_no_target_fire_ratio_per_episode"]
+            no_target_fire = "-" if no_target_fire is None else f"{no_target_fire:.1%}"
+            tokens_per_episode = record["mean_reported_tokens_per_requested_episode"]
+            tokens_per_episode = "-" if tokens_per_episode is None else f"{tokens_per_episode:.0f}"
+            tokens_per_eligible = record["mean_reported_tokens_per_eligible_episode"]
+            tokens_per_eligible = "-" if tokens_per_eligible is None else f"{tokens_per_eligible:.0f}"
+            cost_per_success = record["mean_reported_tokens_per_success"]
+            cost_per_success = "-" if cost_per_success is None else f"{cost_per_success:.0f}"
+            latency_per_eligible = record["mean_model_latency_per_eligible_episode"]
+            latency_per_eligible = "-" if latency_per_eligible is None else f"{latency_per_eligible:.2f}s"
+            wall_per_eligible = record["mean_wall_seconds_per_eligible_episode"]
+            wall_per_eligible = "-" if wall_per_eligible is None else f"{wall_per_eligible:.2f}s"
             rows.append(f'<tr><td>{html.escape(record["task_id"])}</td>'
+                f'<td>{record["successes"]}/{record["episodes"]} ({budget_rate})</td>'
                 f'<td>{record["successes"]}/{record["eligible_episodes"]} ({success_rate})</td>'
                 f'<td>{record["invalid_episodes"]}</td><td>{html.escape(invalid_reasons)}</td>'
-                f'<td>{record["mean_model_latency_seconds"]:.2f}s</td>'
-                f'<td>{record["total_model_requests"]}</td><td>{record["total_prompt_tokens"] + record["total_completion_tokens"]}</td>'
+                f'<td>{stationary}</td><td>{no_target_fire}</td>'
+                f'<td>{token_count}</td><td>{tokens_per_episode}</td><td>{tokens_per_eligible}</td><td>{cost_per_success}</td>'
+                f'<td>{record["mean_model_latency_per_requested_episode"]:.2f}s</td>'
+                f'<td>{latency_per_eligible}</td>'
+                f'<td>{record["mean_wall_seconds_per_requested_episode"]:.2f}s</td>'
+                f'<td>{wall_per_eligible}</td>'
                 f'<td>{record["total_movement_interventions"]}/{record["total_llm_decisions"]} ({record["movement_intervention_rate"]:.1%})</td></tr>')
         report = ('<!doctype html><html lang="zh"><meta charset="utf-8"><title>GamePilot LLM Agent</title>'
             '<style>body{background:#f5f0e8;color:#25221e;font:16px system-ui;margin:48px auto;max-width:1050px;padding:20px}'
@@ -445,7 +491,11 @@ def main():
             'td,th{text-align:left;padding:12px;border-bottom:1px solid #d5ccc0}</style>'
             f'<h1>GamePilot · LLM 游戏任务 Agent</h1><p>Provider: {html.escape(settings.provider)} · Model: {html.escape(settings.model)}</p>'
             f'<p>Policy: {result["policy"]} · 移动干预半径：{DANGER_RADIUS_PX:g} px；规则辅助策略为模型与规则混合策略。</p>'
-            '<table><tr><th>任务</th><th>成功率</th><th>无效局</th><th>无效原因</th><th>模型延迟</th><th>请求数</th><th>Token 数</th><th>干预/决策</th></tr>'
+            '<table><tr><th>任务</th><th>预算内完成</th><th>有效局成功</th><th>无效局</th><th>无效原因</th>'
+            '<th>静止请求</th><th>无目标开火</th><th>总 Token</th><th>Token/请求局</th>'
+            '<th>Token/有效局</th><th>Token/成功</th><th>模型延迟/请求局</th>'
+            '<th>模型延迟/有效局</th><th>总耗时/请求局</th><th>总耗时/有效局</th>'
+            '<th>干预/决策</th></tr>'
             + ''.join(rows) + '</table><p>无效局不计入成功率；成绩由游戏事件和任务 grader 决定。逐局数据见 episodes.csv / results.json。</p></html>')
         (output / "report.html").write_text(report, encoding="utf-8")
     elif args.command == "compare-task-runs":

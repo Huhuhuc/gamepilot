@@ -6,6 +6,7 @@ import pytest
 
 from gamepilot import experiment
 from gamepilot.llm_agent.provider import ChatResult
+from gamepilot.tasks import TASK_DIR, load_task
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -91,3 +92,58 @@ def test_cli_runs_and_reports_survival_guard(tmp_path, monkeypatch):
     assert row["survival_guard_interventions"] == "1"
     assert row["movement_interventions"] == "1"
     assert "llm_survival_guard" in (output / "report.html").read_text(encoding="utf-8")
+
+
+def test_cli_runs_exact_frozen_manifest_and_writes_behavior_cost_report(tmp_path, monkeypatch):
+    from test_llm_agent import _install_shield_test_env
+    _install_shield_test_env(monkeypatch)
+
+    class Provider:
+        def __init__(self, settings):
+            pass
+        def call_tool(self, *_args, **_kwargs):
+            return ChatResult("step_game", {"move": 1, "shoot": 8, "repeat": 3}, {},
+                              {"prompt_tokens": 3, "completion_tokens": 2})
+
+    task = load_task(TASK_DIR / "kill_target.json")
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps({
+        "benchmark_id": "cli-test-v1", "schema_version": 1,
+        "purpose": "exact seed plumbing",
+        "tasks": [{"task_id": task.task_id, "task_sha256": task.sha256,
+                   "seeds": [2012, 2014]}],
+    }), encoding="utf-8")
+    monkeypatch.setattr(experiment, "ChatProvider", Provider)
+    monkeypatch.setenv("GAMEPILOT_LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("GAMEPILOT_LLM_MODEL", "test")
+    output = tmp_path / "frozen-run"
+    monkeypatch.setattr(sys, "argv", ["gamepilot", "evaluate-llm",
+        "--benchmark-manifest", str(manifest_path), "--output", str(output)])
+
+    experiment.main()
+
+    result = json.loads((output / "results.json").read_text(encoding="utf-8"))
+    assert result["benchmark_id"] == "cli-test-v1"
+    assert result["evaluation_manifest_sha256"]
+    assert [row["seed"] for row in result["tasks"][0]["rows"]] == [2012, 2014]
+    assert (output / "benchmark-manifest.json").exists()
+    report = (output / "report.html").read_text(encoding="utf-8")
+    assert "预算内完成" in report and "有效局成功" in report
+    assert "静止请求" in report and "Token/成功" in report
+
+
+def test_cli_rejects_manifest_with_seed_overrides_before_output(tmp_path, monkeypatch):
+    task = load_task(TASK_DIR / "kill_target.json")
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps({
+        "benchmark_id": "cli-test-v1", "schema_version": 1,
+        "purpose": "conflicting arguments",
+        "tasks": [{"task_id": task.task_id, "task_sha256": task.sha256, "seeds": [2000]}],
+    }), encoding="utf-8")
+    output = tmp_path / "must-not-exist"
+    monkeypatch.setattr(sys, "argv", ["gamepilot", "evaluate-llm",
+        "--benchmark-manifest", str(manifest_path), "--start-seed", "2001",
+        "--output", str(output)])
+    with pytest.raises(ValueError, match="cannot be combined"):
+        experiment.main()
+    assert not output.exists()

@@ -8,6 +8,7 @@ import time
 import numpy as np
 
 from ..env import PilotEnv
+from ..benchmark import behavior_metrics
 from ..tasks import TaskSpec, grade_task
 from .controller import AgentDecisionError, TaskAgent
 from .provider import ProviderError
@@ -33,6 +34,12 @@ def evaluate_episode(agent: TaskAgent, task: TaskSpec, *, seed: int, visible: bo
     survival_guard_interventions = 0
     policy = ("llm_survival_guard" if survival_guard else
               "llm_safety_shield" if safety_shield else "llm")
+
+    def objective_values(episode_info: dict) -> dict:
+        source = {"survive_seconds": "seconds", "kills": "kills", "pickups": "pickups_collected"}
+        return {objective.type: episode_info.get(source[objective.type])
+                for objective in task.objectives}
+
     agent.reset_episode()
     error_category = None
     terminated = truncated = False
@@ -49,6 +56,8 @@ def evaluate_episode(agent: TaskAgent, task: TaskSpec, *, seed: int, visible: bo
         while True:
             before_obs = obs.copy()
             before_info = dict(info)
+            enemy_slots = np.asarray(obs[12:60], dtype=float).reshape(6, 8)
+            observed_active_enemy_count = int(np.count_nonzero(enemy_slots[:, 6] > 0.5))
             raw_action, call_usage = agent.decide(task, obs, info, decision_index=decision_index,
                                                   previous_action=previous_action,
                                                   previous_grade=previous_grade)
@@ -76,6 +85,9 @@ def evaluate_episode(agent: TaskAgent, task: TaskSpec, *, seed: int, visible: bo
                 "survival_guard_reason": guard["reason"],
                 "survival_guard_threat_clearance_px": guard["threat_clearance_px"],
                 "survival_guard_danger_radius_px": guard["danger_radius_px"],
+                "observed_active_enemy_count": observed_active_enemy_count,
+                "observed_objectives": objective_values(before_info),
+                "damage_since_previous_decision": damage_taken_recently,
                 **call_usage}
             decision_started = time.monotonic()
             decision_record["executed_repeat"] = 0
@@ -102,6 +114,9 @@ def evaluate_episode(agent: TaskAgent, task: TaskSpec, *, seed: int, visible: bo
             decision_record["executed_repeat"] = repeat_index + 1
             decision_record["batch_stop_reason"] = batch_stop_reason
             decision_record["execution_seconds"] = time.monotonic() - decision_started
+            decision_record["result_objectives"] = objective_values(info)
+            if isinstance(before_info.get("damage"), (int, float)) and isinstance(info.get("damage"), (int, float)):
+                decision_record["damage_delta"] = info["damage"] - before_info["damage"]
             damage_taken_recently = (
                 isinstance(before_info.get("damage"), (int, float))
                 and isinstance(info.get("damage"), (int, float))
@@ -153,12 +168,20 @@ def evaluate_episode(agent: TaskAgent, task: TaskSpec, *, seed: int, visible: bo
            "movement_interventions": shield_interventions + survival_guard_interventions,
            "movement_intervention_rate": (shield_interventions + survival_guard_interventions) / decision_count if decision_count else 0.0,
            "wall_seconds": round(time.monotonic() - started, 3)}
+    row.update(behavior_metrics(decisions))
     if trace_path:
         trace = {**row, "decisions": decisions, "actions": actions,
                  "rewards": rewards, "states": states,
                  "recent_action_outcomes": agent.history}
         Path(trace_path).write_text(json.dumps(trace, ensure_ascii=False, indent=2), encoding="utf-8")
     return row
+
+
+def _known_sum(rows: list[dict], key: str):
+    values = [row.get(key) for row in rows]
+    if not values or any(type(value) not in (int, float) for value in values):
+        return None
+    return sum(values)
 
 
 def evaluate_task_agent(agent: TaskAgent, task: TaskSpec, *, seeds, visible: bool = False,
@@ -179,15 +202,22 @@ def evaluate_task_agent(agent: TaskAgent, task: TaskSpec, *, seeds, visible: boo
             survival_guard=survival_guard))
     eligible = [row for row in rows if row["task_status"] in {"success", "failure"}]
     success = sum(row["task_status"] == "success" for row in eligible)
+    total_prompt_tokens = _known_sum(rows, "prompt_tokens")
+    total_completion_tokens = _known_sum(rows, "completion_tokens")
+    total_tokens = (total_prompt_tokens + total_completion_tokens
+                    if total_prompt_tokens is not None and total_completion_tokens is not None else None)
+    total_model_latency = _known_sum(rows, "model_latency_seconds")
+    total_wall_seconds = _known_sum(rows, "wall_seconds")
     total_decisions = sum(row["llm_decisions"] for row in rows)
     total_interventions = sum(row["shield_interventions"] for row in rows)
     total_guard_interventions = sum(row["survival_guard_interventions"] for row in rows)
     policy = ("llm_survival_guard" if survival_guard else
               "llm_safety_shield" if safety_shield else "llm")
-    return {"task_id": task.task_id, "task_version": task.version, "task_sha256": task.sha256,
+    record = {"task_id": task.task_id, "task_version": task.version, "task_sha256": task.sha256,
             "policy": policy,
             "episodes": len(rows), "eligible_episodes": len(eligible), "successes": success,
             "success_rate": success / len(eligible) if eligible else None,
+            "budget_qualified_success_rate": success / len(rows),
             "invalid_episodes": len(rows) - len(eligible),
             "total_llm_decisions": total_decisions,
             "total_shield_interventions": total_interventions,
@@ -201,10 +231,35 @@ def evaluate_task_agent(agent: TaskAgent, task: TaskSpec, *, seeds, visible: boo
             "mean_kills": float(np.mean([r["kills"] for r in rows if r["kills"] is not None])) if any(r["kills"] is not None for r in rows) else None,
             "mean_model_latency_seconds": float(np.mean([r["model_latency_seconds"] for r in rows])),
             "total_model_requests": sum(r["model_requests"] for r in rows),
-            "total_prompt_tokens": sum(r["prompt_tokens"] for r in rows),
-            "total_completion_tokens": sum(r["completion_tokens"] for r in rows),
+            "total_prompt_tokens": total_prompt_tokens,
+            "total_completion_tokens": total_completion_tokens,
+            "total_reported_tokens": total_tokens,
+            "mean_reported_tokens_per_requested_episode": total_tokens / len(rows) if total_tokens is not None else None,
+            "mean_reported_tokens_per_eligible_episode": total_tokens / len(eligible) if total_tokens is not None and eligible else None,
+            "mean_reported_tokens_per_success": total_tokens / success if total_tokens is not None and success else None,
+            "total_model_latency_seconds": total_model_latency,
+            "mean_model_latency_per_requested_episode": total_model_latency / len(rows) if total_model_latency is not None else None,
+            "mean_model_latency_per_eligible_episode": total_model_latency / len(eligible) if total_model_latency is not None and eligible else None,
+            "mean_model_latency_per_success": total_model_latency / success if total_model_latency is not None and success else None,
+            "total_wall_seconds": total_wall_seconds,
+            "mean_wall_seconds_per_requested_episode": total_wall_seconds / len(rows) if total_wall_seconds is not None else None,
+            "mean_wall_seconds_per_eligible_episode": total_wall_seconds / len(eligible) if total_wall_seconds is not None and eligible else None,
+            "mean_wall_seconds_per_success": total_wall_seconds / success if total_wall_seconds is not None and success else None,
+            "mean_game_seconds_per_requested_episode": _known_sum(rows, "seconds") / len(rows)
+                if _known_sum(rows, "seconds") is not None else None,
             "failure_reasons": {reason: sum(r["task_reason"] == reason for r in rows)
                                 for reason in sorted({r["task_reason"] for r in rows if r["task_status"] == "failure"})},
             "invalid_reasons": {reason: sum(r["task_reason"] == reason for r in rows)
                                 for reason in sorted({r["task_reason"] for r in rows if r["task_status"] == "invalid"})},
             "rows": rows}
+    for metric in ("raw_stationary_ratio", "executed_stationary_ratio", "no_target_fire_ratio",
+                   "post_damage_movement_ratio", "objective_progress_ratio"):
+        values = [row[metric] for row in rows if type(row.get(metric)) in (int, float)]
+        record[f"mean_{metric}_per_episode"] = float(np.mean(values)) if values else None
+    known_windows = [row["no_progress_windows_10"] for row in rows
+                     if type(row.get("no_progress_windows_10")) is int]
+    record["total_no_progress_windows_10"] = sum(known_windows) if known_windows else None
+    record["objective_progress_observed_decisions"] = sum(
+        row["objective_progress_observed_decisions"] for row in rows)
+    record["behavior_episode_count"] = sum(row["behavior_observed_decisions"] > 0 for row in rows)
+    return record

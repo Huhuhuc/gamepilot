@@ -277,3 +277,75 @@ near-threat stationary rule; no decision met the recent-damage/toward-threat
 condition. Because the guard run had no eligible outcomes, there is no paired
 survival or success comparison. The different damage/kill averages are
 descriptive values from this five-seed run and do not establish improvement.
+
+## Frozen Benchmark and Failure Analysis
+
+`benchmarks/gamepilot-eval-v1.json` freezes the four versioned task hashes and
+seeds 2000-2004 for each task. The manifest is validated before provider setup,
+output creation, or Godot launch. A manifest-backed run records the manifest
+ID/hash and copies the canonical manifest to its output directory. Explicit
+task, episode-count, or start-seed overrides are rejected when a manifest is
+selected.
+
+Each report distinguishes budget-qualified completion (successes divided by
+requested episodes) from game success rate (successes divided by eligible game
+outcomes). Invalid and incomplete episodes retain their reason and remain
+outside the eligible denominator. With zero eligible outcomes the game success
+rate is `n/a`; it is never reported as zero.
+
+Decision traces include active-enemy count and objective counters observed
+before and after the action batch, plus whether the preceding batch incurred
+damage. Derived behavior markers include requested/executed stationary ratios,
+firing while no enemy is observable, movement after damage, objective progress
+per decision, and non-overlapping 10-decision windows without objective-counter
+progress. These are descriptive signals; they do not infer model intent or
+cause. Reports include total prompt/completion tokens when supplied, model
+latency, wall-clock and game time, plus usage per requested episode, eligible
+outcome, and success where denominators exist. Missing usage remains unknown.
+When a hard token budget is configured and the provider omits usage, the runner
+stops before executing that response and marks the episode
+`agent_token_usage_unavailable`.
+
+### Fixed Qwen Diagnostic (2026-11-26)
+
+The frozen manifest was run with Ollama `qwen3:4b` for raw LLM and
+`llm_survival_guard`, each with max repeat 30, 30 requests, 30,000 reported
+tokens per episode, and history window 4. Both used the same 20 task/seed cases
+and code/manifest fingerprints. Full outputs and traces are retained locally at
+`runs/qwen-raw-eval-v1-20261126/`,
+`runs/qwen-guard-eval-v1-20261126/`, and per-task comparisons at
+`runs/qwen-paired-eval-v1-20261126/`.
+
+| Task | Raw valid / success | Guard valid / success | Raw invalid | Guard invalid | Guard interventions |
+|---|---:|---:|---:|---:|---:|
+| `survive_60` | 1 / 0 | 1 / 0 | 4 | 4 | 28 |
+| `kill_target` | 0 / 0 | 0 / 0 | 5 | 5 | 41 |
+| `survive_damage_limit` | 2 / 0 | 0 / 0 | 3 | 5 | 14 |
+| `collect_and_survive` | 0 / 0 | 0 / 0 | 5 | 5 | 31 |
+| **Total** | **3 / 0** | **1 / 0** | **17** | **19** | **114** |
+
+All 40 requested episodes had zero task successes. The raw group had three
+eligible game outcomes, all failures (two `damage_limit`, one `player_death`);
+the guard group had one eligible game outcome, also `player_death`. There were
+zero eligible seed pairs across all four tasks, so no paired gameplay effect is
+estimable. The guard changed 114 of 355 decisions (32.1%); in `survive_60`, the
+mean executed stationary ratio was 47.4% versus 82.2% raw requested stationary
+actions, and in `kill_target` it was 44.4% versus 92.5%. These are observed
+action changes, not evidence of improved survival or task success.
+
+The raw group reported 582,609 total tokens and the guard group 611,868. Some
+per-episode totals exceed the configured 30,000 cap because providers report
+usage only after generating a response; the runner stops before executing an
+over-budget response but cannot prevent that final generation cost. This
+diagnostic therefore exposes a provider-side hard-budget limitation. It is a
+five-seed-per-task diagnostic, not a general capability estimate or a
+statistically powered comparison.
+
+Raw and rule-assisted runs must match provider, model, code fingerprint,
+manifest, task hash, seed set, and budgets. If no seeds are eligible on both
+sides, the report retains per-run behavior and cost summaries but does not
+produce a gameplay success delta. The manifest run command is:
+
+```powershell
+.\.venv\Scripts\python.exe -m gamepilot.experiment evaluate-llm --benchmark-manifest benchmarks/gamepilot-eval-v1.json --max-repeat 30 --max-requests-per-episode 30 --max-tokens-per-episode 30000 --history-window 4 --output runs/qwen-raw-v1
+```
