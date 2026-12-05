@@ -1,7 +1,7 @@
 # GamePilot Opportunistic Pickup Behavior
 
 Date: 2026-12-05
-Status: Proposed; awaiting user review.
+Status: Approved by user; implemented and verified.
 
 ## Goal
 

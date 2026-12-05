@@ -511,7 +511,126 @@ def test_agent_prompt_explains_action_batch_and_firing_semantics():
     assert "largest safe repeat" in prompt
     assert "checks the task and terminal state after every individual game action" in prompt
     assert "shoot using its aim_direction" in prompt
-    assert "new damage event also ends the current batch" in prompt
+    assert "new damage event or confirmed pickup also ends the current batch" in prompt
+    assert "tactical opportunities on every task" in prompt
+    assert "spiral_shot to form_buff_fraction" in prompt
+    assert "pursue enough pickups to satisfy it" in prompt
+    assert "inactive or nearly expired buff" in prompt
+    assert "confirmed pickup also ends the current batch" in prompt
+
+
+def test_pickup_ends_batch_records_buff_and_replans_from_fresh_state(tmp_path, monkeypatch):
+    executed_actions = []
+
+    class PickupEnv:
+        def __init__(self, **_kwargs):
+            self.steps = 0
+
+        def reset(self, *, seed):
+            obs = np.zeros(76, dtype=np.float32)
+            obs[60] = 0.25  # pickup is 64 px to the right
+            obs[62] = 0.0    # speed buff
+            obs[63] = 1.0
+            return obs, {"seed": seed, "seconds": 0.0, "health": 5,
+                         "damage": 0, "kills": 0, "pickups_collected": 0,
+                         "outcome": "running"}
+
+        def step(self, action):
+            self.steps += 1
+            executed_actions.append(list(action))
+            obs = np.zeros(76, dtype=np.float32)
+            if self.steps == 1:
+                obs[8] = 0.9  # normalized remaining speed-buff time
+                info = {"seconds": 0.1, "health": 5, "damage": 0, "kills": 0,
+                        "pickups_collected": 1, "outcome": "running"}
+                return obs, 0.0, False, False, info
+            info = {"seconds": 0.2, "health": 5, "damage": 0, "kills": 20,
+                    "pickups_collected": 1, "outcome": "success", "is_success": True}
+            return obs, 0.0, True, False, info
+
+        def close(self):
+            pass
+
+    class PickupProvider:
+        def __init__(self):
+            self.payloads = []
+
+        def call_tool(self, messages, *, max_repeat):
+            payload = json.loads(messages[-1]["content"])
+            self.payloads.append(payload)
+            if len(self.payloads) == 1:
+                assert payload["state"]["nearest_pickups"][0]["move_direction"] == 1
+                action = {"move": 1, "shoot": 0, "repeat": 5}
+            else:
+                action = {"move": 0, "shoot": 2, "repeat": 1}
+            return ChatResult("step_game", action, {"role": "assistant", "content": ""},
+                              {"prompt_tokens": 1, "completion_tokens": 1})
+
+    monkeypatch.setattr("gamepilot.llm_agent.evaluator.PilotEnv", PickupEnv)
+    provider = PickupProvider()
+    trace_path = tmp_path / "pickup-replan.json"
+    row = evaluate_episode(TaskAgent(provider, max_repeat=5),
+        load_task(TASK_DIR / "kill_target.json"), seed=2000, trace_path=trace_path)
+
+    trace = json.loads(trace_path.read_text(encoding="utf-8"))
+    first = trace["decisions"][0]
+    assert row["task_status"] == "success"
+    assert executed_actions == [[1, 0], [0, 2]]
+    assert first["raw_action"] == {"move": 1, "shoot": 0, "repeat": 5}
+    assert first["executed_action"] == first["raw_action"]
+    assert first["executed_repeat"] == 1
+    assert first["batch_stop_reason"] == "pickup_collected"
+    assert first["pickups_collected_before"] == 0
+    assert first["pickups_collected_after"] == 1
+    assert first["pickup_count_delta"] == 1
+    assert first["buff_timers_before"]["speed"] == 0.0
+    assert first["buff_timers_after"]["speed"] == pytest.approx(0.9)
+    assert provider.payloads[1]["state"]["player"]["speed_buff_fraction"] == pytest.approx(0.9)
+    history = provider.payloads[1]["recent_history"][-1]
+    assert history["delta"]["pickups_collected"] == 1
+    assert history["delta"]["buff_timer_changes"]["speed"] == pytest.approx(0.9)
+
+
+@pytest.mark.parametrize("include_counter, counter_value", [(True, 0), (False, None)])
+def test_no_pickup_evidence_does_not_interrupt_action_batch(tmp_path, monkeypatch,
+                                                            include_counter, counter_value):
+    class NoPickupEnv:
+        def __init__(self, **_kwargs):
+            self.steps = 0
+
+        def reset(self, *, seed):
+            return np.zeros(76, dtype=np.float32), {
+                "seed": seed, "seconds": 0.0, "health": 5, "damage": 0,
+                "kills": 0, "pickups_collected": 0, "outcome": "running"}
+
+        def step(self, _action):
+            self.steps += 1
+            info = {"seconds": self.steps * 0.1, "health": 5, "damage": 0,
+                    "kills": 20 if self.steps == 3 else 0, "outcome": "running"}
+            if include_counter:
+                info["pickups_collected"] = counter_value
+            if self.steps == 3:
+                info.update(outcome="success", is_success=True)
+            return np.zeros(76, dtype=np.float32), 0.0, self.steps == 3, False, info
+
+        def close(self):
+            pass
+
+    class RepeatingProvider:
+        def call_tool(self, *_args, **_kwargs):
+            return ChatResult("step_game", {"move": 0, "shoot": 2, "repeat": 3}, {}, {})
+
+    monkeypatch.setattr("gamepilot.llm_agent.evaluator.PilotEnv", NoPickupEnv)
+    trace_path = tmp_path / "no-pickup.json"
+    row = evaluate_episode(TaskAgent(RepeatingProvider(), max_repeat=3),
+        load_task(TASK_DIR / "kill_target.json"), seed=2000, trace_path=trace_path)
+
+    decision = json.loads(trace_path.read_text(encoding="utf-8"))["decisions"][0]
+    assert row["task_status"] == ("success" if include_counter else "invalid")
+    assert decision["executed_repeat"] == (3 if include_counter else 1)
+    assert decision["batch_stop_reason"] == ("objectives_met" if include_counter
+                                               else "missing_episode_evidence")
+    assert decision["pickup_count_delta"] == (0 if include_counter else None)
 
 
 def test_damage_interrupts_batch_and_agent_replans_from_updated_state(tmp_path, monkeypatch):

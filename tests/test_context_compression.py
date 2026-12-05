@@ -46,6 +46,16 @@ def test_empty_history_and_zero_recent_are_supported():
     assert [event["history_index"] for event in result["key_events"]] == [1]
 
 
+def test_collected_pickup_is_retained_as_a_key_event():
+    history = [_entry(i, delta_extra={"pickups_collected": 1 if i == 1 else 0})
+               for i in range(8)]
+
+    result = compress_history(history, token_budget=10_000, keep_recent=1)
+
+    assert [event["history_index"] for event in result["key_events"]] == [1]
+    assert result["key_events"][0]["event"]["delta"]["pickups_collected"] == 1
+
+
 def test_summary_aggregates_numeric_deltas_and_resolves_action_ties_by_first_seen():
     history = [_entry(0, move=4, delta_extra={"kills": "unknown"}),
                _entry(1, move=5, status="success"),
@@ -58,11 +68,11 @@ def test_summary_aggregates_numeric_deltas_and_resolves_action_ties_by_first_see
     assert summary["damage_delta_sum"] == 0
     assert summary["kills_delta_sum"] == 2
     assert summary["pickups_delta_sum"] == 3
-    assert summary["dropped_items"] == 3
+    assert summary["dropped_items"] == 2
     assert summary["status_changes"] == [
         {"history_index": 1, "status": "success"},
         {"history_index": 2, "status": "running"}]
-    assert result["key_events"][0]["history_index"] == 1
+    assert [event["history_index"] for event in result["key_events"]] == [1, 2]
 
 
 def test_status_transitions_at_summary_chunk_boundaries_are_retained():
@@ -86,7 +96,7 @@ def test_budget_prunes_oldest_summary_chunks_but_preserves_key_events_and_recent
     result = compress_history(history, token_budget=budget, keep_recent=2)
 
     assert result["kept_recent"] == history[-2:]
-    assert [event["history_index"] for event in result["key_events"]] == [1, 7]
+    assert [event["history_index"] for event in result["key_events"]] == [1, 2, 4, 5, 7, 8, 10, 11]
     assert result["dropped_items"] > 0
     assert result["estimated_tokens_after"] <= roomy["estimated_tokens_after"]
     assert result["over_budget"] is False

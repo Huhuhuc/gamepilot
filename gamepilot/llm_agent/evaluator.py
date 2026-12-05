@@ -10,7 +10,7 @@ import numpy as np
 from ..env import PilotEnv
 from ..benchmark import behavior_metrics
 from ..tasks import TaskSpec, grade_task
-from .controller import AgentDecisionError, TaskAgent
+from .controller import AgentDecisionError, TaskAgent, observation_summary
 from .provider import ProviderError
 from .safety import DANGER_RADIUS_PX, apply_safety_shield, apply_survival_guard
 
@@ -39,6 +39,19 @@ def evaluate_episode(agent: TaskAgent, task: TaskSpec, *, seed: int, visible: bo
         source = {"survive_seconds": "seconds", "kills": "kills", "pickups": "pickups_collected"}
         return {objective.type: episode_info.get(source[objective.type])
                 for objective in task.objectives}
+
+    def buff_timers(observation) -> dict:
+        player = observation_summary(observation, {})["player"]
+        return {"speed": player["speed_buff_fraction"],
+                "rapid_fire": player["rapid_buff_fraction"],
+                "form": player["form_buff_fraction"]}
+
+    def pickup_delta(before: dict, after: dict) -> int | float | None:
+        old = before.get("pickups_collected")
+        new = after.get("pickups_collected")
+        if (type(old) not in (int, float) or type(new) not in (int, float)):
+            return None
+        return new - old
 
     agent.reset_episode()
     error_category = None
@@ -87,6 +100,8 @@ def evaluate_episode(agent: TaskAgent, task: TaskSpec, *, seed: int, visible: bo
                 "survival_guard_danger_radius_px": guard["danger_radius_px"],
                 "observed_active_enemy_count": observed_active_enemy_count,
                 "observed_objectives": objective_values(before_info),
+                "pickups_collected_before": before_info.get("pickups_collected"),
+                "buff_timers_before": buff_timers(before_obs),
                 "damage_since_previous_decision": damage_taken_recently,
                 **call_usage}
             decision_started = time.monotonic()
@@ -111,10 +126,17 @@ def evaluate_episode(agent: TaskAgent, task: TaskSpec, *, seed: int, visible: bo
                         and info["damage"] > before_info["damage"]):
                     batch_stop_reason = "damage_taken"
                     break
+                collected = pickup_delta(before_info, info)
+                if collected is not None and collected > 0:
+                    batch_stop_reason = "pickup_collected"
+                    break
             decision_record["executed_repeat"] = repeat_index + 1
             decision_record["batch_stop_reason"] = batch_stop_reason
             decision_record["execution_seconds"] = time.monotonic() - decision_started
             decision_record["result_objectives"] = objective_values(info)
+            decision_record["pickups_collected_after"] = info.get("pickups_collected")
+            decision_record["pickup_count_delta"] = pickup_delta(before_info, info)
+            decision_record["buff_timers_after"] = buff_timers(obs)
             if isinstance(before_info.get("damage"), (int, float)) and isinstance(info.get("damage"), (int, float)):
                 decision_record["damage_delta"] = info["damage"] - before_info["damage"]
             damage_taken_recently = (

@@ -27,8 +27,12 @@ if (-not (Test-Path -LiteralPath '.venv\Scripts\python.exe')) {
     if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
 }
 $env:PYTHONUTF8 = '1'
-& $env:GODOT_BIN --headless --path game --editor --import --quit
-if ($LASTEXITCODE -ne 0) { throw 'Godot import failed' }
+$importProcess = Start-Process -FilePath $env:GODOT_BIN `
+    -ArgumentList @('--headless', '--path', 'game', '--editor', '--import', '--quit') `
+    -NoNewWindow -Wait -PassThru
+if ($importProcess.ExitCode -ne 0) {
+    throw "Godot import failed with exit code $($importProcess.ExitCode). Check the Godot output above."
+}
 switch ($Mode) {
     'Play' { & $env:GODOT_BIN --path game }
     'Verify' {

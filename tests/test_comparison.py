@@ -73,6 +73,19 @@ def test_comparison_rejects_duplicate_seed_rows(tmp_path):
         compare_task_runs(baseline, llm, task_id="kill_target")
 
 
+@pytest.mark.parametrize("right_code", [None, "other-code", ""])
+def test_rule_llm_comparison_rejects_unverifiable_game_version(tmp_path, right_code):
+    paths = [tmp_path / 'rule.json', tmp_path / 'llm.json']
+    for path, policy, code in zip(paths, ['rule', 'llm'], ['code-v1', right_code]):
+        _write(path, policy, [_row(2000, 'success')])
+        data = json.loads(path.read_text())
+        if code is not None:
+            data['code_sha256'] = code
+        path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match='code_sha256'):
+        compare_task_runs(*paths, task_id='kill_target')
+
+
 def _llm_pair(tmp_path):
     paths = [tmp_path / "raw.json", tmp_path / "shield.json"]
     for path, policy, interventions in zip(paths, ["llm", "llm_safety_shield"], [0, 2]):

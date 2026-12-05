@@ -34,9 +34,11 @@ def _numeric(value: object) -> bool:
 def _is_key_event(entry: dict) -> bool:
     delta = entry.get("delta")
     damage = delta.get("damage") if isinstance(delta, dict) else None
+    pickups = delta.get("pickups_collected") if isinstance(delta, dict) else None
     damaged = _numeric(damage) and damage > 0
+    collected_pickup = _numeric(pickups) and pickups > 0
     status = entry.get("task_status")
-    return bool(damaged or (status is not None and status != "running"))
+    return bool(damaged or collected_pickup or (status is not None and status != "running"))
 
 
 def _summary_chunk(history: list[dict], start: int, end: int) -> dict:

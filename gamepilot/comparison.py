@@ -53,6 +53,13 @@ def compare_task_runs(baseline_path: str | Path, llm_path: str | Path, *,
     llm = _select(llm_data, task_id, llm_policy)
     if baseline["task_sha256"] != llm["task_sha256"]:
         raise ValueError("task definition hashes differ")
+    # A task hash alone cannot prove that the underlying game implementation matches.
+    if "code_sha256" in baseline_data or "code_sha256" in llm_data:
+        left_code, right_code = baseline_data.get("code_sha256"), llm_data.get("code_sha256")
+        if not isinstance(left_code, str) or not left_code or not isinstance(right_code, str) or not right_code:
+            raise ValueError("comparison missing code_sha256")
+        if left_code != right_code:
+            raise ValueError("comparison settings differ: code_sha256")
     if baseline_data.get("evaluation_manifest_sha256") != llm_data.get("evaluation_manifest_sha256"):
         if baseline_data.get("evaluation_manifest_sha256") is not None or llm_data.get("evaluation_manifest_sha256") is not None:
             raise ValueError("evaluation manifest hashes differ")

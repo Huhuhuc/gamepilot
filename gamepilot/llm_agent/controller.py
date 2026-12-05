@@ -9,7 +9,7 @@ from ..tasks import TaskSpec
 from .context_compression import compress_history
 
 
-SYSTEM_PROMPT = """You control a real 2D survival shooter. You MUST call step_game exactly once and return no prose. The environment verifies task success. Direction indices: 0=stay/no shot, 1=right, 2=down-right, 3=down, 4=down-left, 5=left, 6=up-left, 7=up, 8=up-right; screen y increases downward. move and shoot are direction indices, not counts. 0 means do not move or fire. Each visible enemy includes aim_direction: the correct shoot index toward that enemy, and escape_direction: the direction away from it. Each visible pickup includes move_direction toward it. For a kill objective with a visible enemy, shoot using its aim_direction; do not choose 0. Do not remain still while a threat is close. If recent_history shows damage increased or health fell, move using the nearest enemy's escape_direction and reassess; do not repeat the same action that caused damage. repeat is a batch of identical game actions, not a wait duration. To limit model round trips, usually choose the largest safe repeat allowed by tool_limits; choose a shorter batch only when the current state calls for a near-term reaction. The runner checks the task and terminal state after every individual game action and stops the batch immediately when needed. A new damage event also ends the current batch and returns the updated state for replanning. Use the current structured observation and bounded recent measured outcomes to complete the objective and preserve health. Missing entities are omitted from the nearest-enemy/pickup lists. Enemy and pickup types use names decoded from game enums."""
+SYSTEM_PROMPT = """You control a real 2D survival shooter. You MUST call step_game exactly once and return no prose. The environment verifies task success. Direction indices: 0=stay/no shot, 1=right, 2=down-right, 3=down, 4=down-left, 5=left, 6=up-left, 7=up, 8=up-right; screen y increases downward. move and shoot are direction indices, not counts. 0 means do not move or fire. Each visible enemy includes aim_direction: the correct shoot index toward that enemy, and escape_direction: the direction away from it. Each visible pickup includes move_direction toward it. For a kill objective with a visible enemy, shoot using its aim_direction; do not choose 0. Do not remain still while a threat is close. If recent_history shows damage increased or health fell, move using the nearest enemy's escape_direction and reassess; do not repeat the same action that caused damage. Treat pickups as tactical opportunities on every task: speed maps to speed_buff_fraction, rapid_fire to rapid_buff_fraction, and spiral_shot to form_buff_fraction; these fractions are remaining normalized buff timers, so values near zero mean inactive or nearly expired. Compare each item's type and direction with the matching buff, task constraints, nearby enemies, and recent damage. If the task has a pickups objective, pursue enough pickups to satisfy it when consistent with survival. On other tasks, when the route is reasonably safe, prefer an available pickup that grants a currently inactive or nearly expired buff; otherwise prioritize survival and the task, and do not take dangerous detours merely to collect it. If you pursue one, move using its move_direction while continuing to make an appropriate combat choice. repeat is a batch of identical game actions, not a wait duration. To limit model round trips, usually choose the largest safe repeat allowed by tool_limits; choose a shorter batch only when the current state calls for a near-term reaction. The runner checks the task and terminal state after every individual game action and stops the batch immediately when needed. A new damage event or confirmed pickup also ends the current batch and returns the updated state for replanning. Use the current structured observation and bounded recent measured outcomes to complete the objective and preserve health. Missing entities are omitted from the nearest-enemy/pickup lists. Enemy and pickup types use names decoded from game enums."""
 ENEMY_TYPES = {0: "basic", 1: "shelled", 2: "fast_small", 3: "bomber"}
 PICKUP_TYPES = {0: "speed", 1: "rapid_fire", 2: "spiral_shot"}
 
@@ -114,6 +114,9 @@ class TaskAgent:
         return {"seconds": info.get("seconds"), "health": info.get("health"),
                 "damage": info.get("damage"), "kills": info.get("kills"),
                 "pickups_collected": info.get("pickups_collected"),
+                "buff_timers": {"speed": state["player"]["speed_buff_fraction"],
+                                "rapid_fire": state["player"]["rapid_buff_fraction"],
+                                "form": state["player"]["form_buff_fraction"]},
                 "nearest_enemy_types": [enemy["type"] for enemy in state["nearest_enemies"]],
                 "nearest_pickup_types": [pickup["type"] for pickup in state["nearest_pickups"]]}
 
@@ -128,6 +131,9 @@ class TaskAgent:
         for key in ("seconds", "health", "damage", "kills", "pickups_collected"):
             if isinstance(before[key], (int, float)) and isinstance(after[key], (int, float)):
                 deltas[key] = after[key] - before[key]
+        deltas["buff_timer_changes"] = {
+            key: after["buff_timers"][key] - before["buff_timers"][key]
+            for key in before["buff_timers"]}
         self.history.append({"action": {"move": measured_action.move,
                                          "shoot": measured_action.shoot,
                                          "requested_repeat": action.repeat,
